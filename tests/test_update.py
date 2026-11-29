@@ -126,6 +126,16 @@ def test_a_build_without_a_signing_key_does_not_update_itself(tmp_path, installe
     assert installed.read_text() == OLD
 
 
+def test_compiled_binary_refuses_unsigned_metadata(installed, monkeypatch):
+    """Version/build metadata cannot drive an update prompt without a signature."""
+    monkeypatch.setattr(update, "SIGNING_KEY", "")
+    manifest = update.make_manifest("9.9.9", "deadbeef", NOW + 1, {})
+    with pytest.raises(update.UpdateError, match="não autenticados"):
+        update.verify(manifest, None)
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    update.verify(manifest, None)                       # source install: informational only
+
+
 def test_signed_build_requires_a_valid_signature(tmp_path, installed, monkeypatch):
     private, public = update.generate_key()
     monkeypatch.setattr(update, "SIGNING_KEY", public)

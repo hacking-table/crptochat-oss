@@ -69,9 +69,8 @@ jobs:
     name: build-${{ matrix.artifact }}
     needs: prepare
     runs-on: ${{ matrix.os }}
-    # Linux amd64 and arm64 are mandatory; macOS and Windows are best effort
-    # and never block the release.
-    continue-on-error: ${{ matrix.optional }}
+    # Every artifact linked from the downloads page is mandatory: a release
+    # must never be published with a macOS/Windows link that returns 404.
     strategy:
       fail-fast: false
       matrix:
@@ -80,16 +79,12 @@ jobs:
           # glibc also runs on newer distributions, not the other way round.
           - os: ubuntu-22.04
             artifact: crptochat-linux-amd64
-            optional: false
           - os: ubuntu-22.04-arm
             artifact: crptochat-linux-arm64
-            optional: false
           - os: macos-latest
             artifact: crptochat-macos-arm64
-            optional: true
           - os: windows-latest
             artifact: crptochat-windows-amd64.exe
-            optional: true
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -203,7 +198,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for required in crptochat-linux-amd64 crptochat-linux-arm64 crptochat-web-dist.tar.gz; do
+          for required in crptochat-linux-amd64 crptochat-linux-arm64 \
+                          crptochat-macos-arm64 crptochat-windows-amd64.exe \
+                          crptochat-web-dist.tar.gz; do
             if [ ! -f "release-assets/$required" ]; then
               echo "::error::$required não foi gerado; nada foi publicado"
               exit 1

@@ -128,7 +128,8 @@ def main() -> int:
 
     with open(os.path.join(HERE, "src", "index.html"), encoding="utf-8") as fh:
         page = fh.read()
-    if page.count("__BUILD_DIR__") < 3:
+    # style.css and main.js: the xterm stylesheet is injected after the login.
+    if page.count("__BUILD_DIR__") < 2:
         fail("src/index.html sem __BUILD_DIR__ nos links")
     with open(os.path.join(DEV, "index.html"), "w", encoding="utf-8") as fh:
         fh.write(page.replace("__BUILD_DIR__", base))

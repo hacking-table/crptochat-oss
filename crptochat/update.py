@@ -375,10 +375,22 @@ def make_manifest(version: str, commit: str, built: int, files: dict[str, str]) 
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+def _require_signed_metadata() -> bool:
+    """A compiled binary cannot safely believe version/build metadata that
+    arrived without a signature, even when it has no key to check it with.
+    Source installs only show an informational notice (they update via pip)."""
+    return (bool(getattr(sys, "frozen", False))
+            or os.environ.get("CRPTOCHAT_REQUIRE_SIGNED_METADATA") == "1")
+
+
 def verify(manifest: bytes, signature: bytes | None, key: str = "") -> None:
-    """Fail closed: a binary that knows a key accepts only releases signed by it."""
+    """Fail closed: signed binaries accept only releases signed by their key,
+    and compiled binaries never trust an unsigned manifest at all."""
     key = key or SIGNING_KEY
     if not key:
+        if _require_signed_metadata():
+            raise UpdateError("metadados de update não autenticados: este binário só aceita "
+                              "releases assinadas; instale pelo site conferindo a assinatura")
         return
     if not signature:
         raise UpdateError("a release não está assinada; esta versão do cliente só aceita releases assinadas")

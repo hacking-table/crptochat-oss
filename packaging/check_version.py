@@ -15,6 +15,10 @@ import subprocess  # nosec B404 - runs git with fixed arguments
 import sys
 
 VERSION_RE = re.compile(r'^__version__ = "(\d+(?:\.\d+){1,3})"$', re.M)
+PYPROJECT_DYNAMIC_RE = re.compile(
+    r'^dynamic\s*=\s*\[[^\]]*"version"[^\]]*\]', re.M)
+PYPROJECT_ATTR_RE = re.compile(
+    r'^\s*version\s*=\s*\{\s*attr\s*=\s*"crptochat\.__version__"\s*\}', re.M)
 
 
 def parse(text: str) -> tuple[int, ...]:
@@ -22,6 +26,15 @@ def parse(text: str) -> tuple[int, ...]:
     if not m:
         raise ValueError("__version__ não encontrado")
     return tuple(int(p) for p in m.group(1).split("."))
+
+
+def check_metadata(current: str, pyproject: str) -> str | None:
+    """The distribution metadata must come from crptochat/__init__.py."""
+    if re.search(r'^version\s*=\s*"', pyproject, re.M):
+        return "pyproject.toml fixou uma versão estática; use dynamic = [\"version\"]"
+    if not (PYPROJECT_DYNAMIC_RE.search(pyproject) and PYPROJECT_ATTR_RE.search(pyproject)):
+        return "pyproject.toml não lê a versão de crptochat.__version__"
+    return None
 
 
 def check(current: str, previous: str) -> str | None:
@@ -39,9 +52,11 @@ def main(argv: list[str]) -> int:
         return 2
     with open("crptochat/__init__.py") as fh:
         current = fh.read()
+    with open("pyproject.toml") as fh:
+        pyproject = fh.read()
     previous = subprocess.run(["git", "show", f"{argv[0]}:crptochat/__init__.py"],  # nosec B603 B607
                               check=True, capture_output=True, text=True).stdout
-    problem = check(current, previous)
+    problem = check(current, previous) or check_metadata(current, pyproject)
     if problem:
         print(f"::error::{problem}")
         return 1

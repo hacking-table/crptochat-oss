@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crptochat"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Chat de terminal cifrado ponta a ponta, com servidor cego e arquivos P2P"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,12 @@ crptochat-admin = "crptochat.admin:main"
 
 [tool.setuptools]
 packages = ["crptochat"]
+
+[tool.setuptools.dynamic]
+# One source of truth: packaging/deploy_lib.py and the release workflow read
+# the same crptochat/__init__.py, so pip metadata can never report another
+# version than the binary.
+version = {attr = "crptochat.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
