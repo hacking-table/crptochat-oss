@@ -96,7 +96,8 @@ def test_a_split_view_is_caught_by_a_head_inside_a_message(home):
                 assert kt.verify_head(h.server.kt_public, head["size"], head["root"], head["ts"], head["sig"])
             assert any("visão dividida" in d["text"] for k, d in alice.events if k == "kt_alert")
             # and the gossip went encrypted: no frame the server saw has the field in clear
-            assert not any("kth" in frame for frame in h.wire)
+            # (the field name with its quotes: base64 bodies can contain the three letters)
+            assert not any('"kth"' in frame for frame in h.wire)
 
             # the other side catches it too, from alice's reply
             await alice.send_dm("carol", "oi")
