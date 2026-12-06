@@ -27,7 +27,18 @@ from . import audio
 from .audio import AudioError, Player, Recorder, sniff
 from .client import ChatClient, ChatError, NeedPassphrase
 from .p2p import human_size
-from .protocol import DEFAULT_PORT, MAX_TTL, format_duration, is_guest_nick, parse_duration, valid_chan, valid_nick
+from .protocol import (
+    DEFAULT_PORT,
+    MAX_TTL,
+    ProtocolError,
+    b64d,
+    b64e,
+    format_duration,
+    is_guest_nick,
+    parse_duration,
+    valid_chan,
+    valid_nick,
+)
 from . import themes, update, vault
 from .notify import Notifier
 from .store import BadPassphrase, Identity, load_prefs, save_prefs
@@ -182,6 +193,7 @@ HELP = [
     ("/verify nick", "confere a chave (ou aceita uma chave que mudou) e marca ✓"),
     ("/fp", "mostra a sua fingerprint"),
     ("/log [reset]", "log de chaves do servidor: o que este computador conferiu (reset esquece a chave do log)"),
+    ("/log testemunha add|del CHAVE  /log quorum N", "testemunhas que precisam ter cossinado o log que você vê"),
     ("/passwd", "troca a senha que protege a sua chave (chave e nick continuam os mesmos)"),
     ("/search texto  (ou Ctrl+F)", "busca nas conversas abertas (só na memória local)"),
     ("/notify on|off|preview on|off", "notificações do sistema em menção e mensagem direta"),
@@ -3209,12 +3221,24 @@ class ChatApp(App):
                     ("yes", "Sim, esquecer", "só depois de confirmar com o operador que o servidor foi refeito"),
                 ])], heading="LOG DE CHAVES"))
             if answer == "yes":
-                kt.reset()
+                await kt.reset()
                 await kt.sync()
                 self.note("log de chaves esquecido e lido de novo do zero", "ok")
             return
+        words = rest.split()
+        if words and words[0].lower() in ("testemunha", "witness"):
+            self._log_witness(words[1:])
+            return
+        if words and words[0].lower() == "quorum":
+            try:
+                kt.set_quorum(int(words[1]) if len(words) == 2 else 0)
+            except ValueError as exc:
+                raise ChatError(f"uso: /log quorum N · {exc}") from None
+            self.note(f"quórum de testemunhas: {kt.quorum} de {len(kt.witnesses)}", "ok")
+            await kt.sync()
+            return
         if arg:
-            raise ChatError("uso: /log [reset]")
+            raise ChatError("uso: /log [reset | testemunha add|del CHAVE | quorum N]")
         if "kt" not in self.client.server_caps:
             self.note("este servidor não tem log de chaves: o primeiro contato depende só do TOFU e do /verify",
                       "info")
@@ -3229,11 +3253,41 @@ class ChatApp(App):
             self.note(f"⚠ log fora de uso: {kt.broken}", "err")
         elif kt.usable:
             self.note("log consistente com tudo o que este computador já viu", "ok")
+        if kt.witnesses:
+            level = "warn" if kt.unwitnessed else "ok"
+            self.note(f"testemunhas: {len(kt.witnessed)} de {kt.quorum} necessária(s) cossinaram há menos de "
+                      f"um dia ({len(kt.witnesses)} configurada(s))", level)
+            vouched = {w["witness"]: w for w in kt.witnessed}
+            for key in kt.witnesses:
+                got = vouched.get(b64e(key))
+                state = f"cossinou {got['size']} registro(s)" if got else "sem cossinatura recente"
+                self._info_line("  testemunha " + ktlog.key_fingerprint(key)[:16] + "…", state)
         if kt.evidence:
             self.note(f"{len(kt.evidence)} evidência(s) guardada(s) no key_log.json da pasta de configuração:",
                       "warn")
             for item in kt.evidence[-5:]:
                 self.note("  " + clean(str(item.get("what", ""))), "warn")
+
+    def _log_witness(self, words: list[str]) -> None:
+        kt = self.client.kt
+        if len(words) != 2 or words[0].lower() not in ("add", "del"):
+            raise ChatError("uso: /log testemunha add|del CHAVE (base64, de 'python -m crptochat.kt witness key')")
+        try:
+            key = b64d(words[1], 32)
+        except ProtocolError:
+            raise ChatError("chave de testemunha inválida (base64 de 32 bytes)") from None
+        name = ktlog.key_fingerprint(key)[:16] + "…"
+        if words[0].lower() == "add":
+            try:
+                added = kt.add_witness(key)
+            except ValueError as exc:
+                raise ChatError(str(exc)) from None
+            self.note(f"testemunha {name} " + ("adicionada: a próxima leitura do log confere a cossinatura dela"
+                                               if added else "já estava na lista"), "ok")
+            self.client.spawn(kt.sync())
+        else:
+            self.note(f"testemunha {name} " + ("removida" if kt.remove_witness(key) else "não estava na lista"),
+                      "ok")
 
     async def cmd_unverify(self, rest: str):
         nick = rest.strip()

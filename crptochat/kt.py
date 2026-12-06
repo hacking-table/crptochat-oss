@@ -24,6 +24,7 @@ from . import crypto
 
 ENTRY_TAG = b"kt1"
 HEAD_TAG = b"crptochat kt head v1\x00"
+COSIGN_TAG = b"crptochat kt cosign v1\x00"
 LEAF_PREFIX = b"\x00"
 NODE_PREFIX = b"\x01"
 HASH_LEN = 32
@@ -254,6 +255,29 @@ def verify_head(log_key: bytes, size: int, root: bytes, timestamp_ms: int, signa
     except ValueError:
         return False
     return crypto.verify(log_key, signature, message)
+
+
+# A witness cosigns (log key, size, root) at its own time, after checking that
+# the head extends every head it saw before. Its signature never covers the
+# log's timestamp: it vouches for the tree, not for the server's clock.
+
+def cosign_message(log_key: bytes, size: int, root: bytes, timestamp_ms: int) -> bytes:
+    if len(log_key) != 32 or len(root) != HASH_LEN or size < 0 or timestamp_ms < 0:
+        raise ValueError("cossinatura inválida")
+    return COSIGN_TAG + log_key + struct.pack(">Q", size) + root + struct.pack(">Q", timestamp_ms)
+
+
+def cosign(witness_key, log_key: bytes, size: int, root: bytes, timestamp_ms: int) -> bytes:
+    return crypto.sign(witness_key, cosign_message(log_key, size, root, timestamp_ms))
+
+
+def verify_cosign(witness: bytes, log_key: bytes, size: int, root: bytes, timestamp_ms: int,
+                  signature: bytes) -> bool:
+    try:
+        message = cosign_message(log_key, size, root, timestamp_ms)
+    except ValueError:
+        return False
+    return crypto.verify(witness, signature, message)
 
 
 def key_fingerprint(log_key: bytes) -> str:

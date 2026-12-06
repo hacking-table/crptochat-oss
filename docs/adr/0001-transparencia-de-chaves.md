@@ -195,7 +195,21 @@ Cada fase é um PR próprio, com testes que falham sem a mudança.
 3. **Fofoca de cabeças** nas mensagens cifradas e o auditor
    `crptochat.kt audit`. Cenário S9 no lab.
 4. **Cliente web** com o mesmo comportamento, reaproveitando o código Python.
-5. **Depois:** testemunhas cossinando cabeças e índice por VRF.
+5. **Depois:** testemunhas cossinando cabeças e índice por VRF, em dois PRs:
+   - **5a, testemunhas.** Mensagem `COSIGN_TAG | chave do log | tamanho | raiz
+     | hora da testemunha`, assinada com Ed25519. A cossinatura cobre a árvore,
+     não o relógio do servidor. O servidor guarda a última cossinatura de cada
+     testemunha que o operador configurou (`--kt-witness`), conferindo
+     assinatura e raiz, e a entrega na `kt_head`. O cliente configura as
+     testemunhas e o quórum (`/log testemunha`, `/log quorum`) e exige que a
+     cabeça recebida seja continuação da cossinada. Cossinaturas com mais de
+     um dia não contam para o quórum. A testemunha é o auditor
+     (`python -m crptochat.kt witness run`), que só cossina depois das
+     conferências. Cenário S11 no lab.
+   - **5b, índice por VRF.** A entrada passa a ser indexada por
+     `VRF(chave do log, nick)` (ECVRF do RFC 9381), para o `kt_entries` não
+     entregar a lista de nicks. Muda o formato do log e exige uma migração
+     própria; fica para depois da 5a.
 
 ## Referências
 

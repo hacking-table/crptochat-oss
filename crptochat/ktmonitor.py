@@ -43,6 +43,8 @@ MAX_EVIDENCE = 20
 SYNC_INTERVAL = 600       # seconds between two reads of the log while connected
 GOSSIP_EVERY = 3600       # seconds between two heads sent to the same contact or channel (unless it grew)
 GOSSIP_CHECK_EVERY = 60   # seconds between two checks of heads received from the same person
+WITNESS_MAX_AGE = 86400   # a cosignature older than this (seconds) no longer counts toward the quorum
+MAX_WITNESSES = 16
 
 
 class KeyLog:
@@ -69,10 +71,15 @@ class KeyLog:
             self.index = {str(n): (int(v[0]), b64d(v[1], 32)) for n, v in dict(s.get("index", {})).items()}
             self.broken = s.get("broken")
             self.evidence = list(s.get("evidence", []))[-MAX_EVIDENCE:]
+            self.witnesses = [b64d(w, 32) for w in s.get("witnesses", [])][:MAX_WITNESSES]
+            self.quorum = max(1, int(s.get("quorum", 1)))
         except MALFORMED:
             # a damaged local file: start over (the server is checked again from scratch)
             self.key, self.head, self.pos, self.frontier, self.index = None, None, 0, [], {}
             self.broken, self.evidence = None, []
+            self.witnesses, self.quorum = [], 1
+        self.witnessed: list[dict] = []     # valid, fresh cosignatures of the configured witnesses
+        self._told_unwitnessed = False
 
     def _save(self) -> None:
         self.client.store.save_kt_state({
@@ -83,13 +90,21 @@ class KeyLog:
             "index": {n: [i, b64e(ik)] for n, (i, ik) in self.index.items()},
             "broken": self.broken,
             "evidence": self.evidence[-MAX_EVIDENCE:],
+            "witnesses": [b64e(w) for w in self.witnesses],
+            "quorum": self.quorum,
         })
 
-    def reset(self) -> None:
+    async def reset(self) -> None:
         """Forget everything about this server's log (after a legitimate reset
-        of the server, confirmed with its operator)."""
-        self.client.store.save_kt_state(None)
-        self._load()
+        of the server, confirmed with its operator). The witnesses chosen by the
+        user are kept."""
+        async with self._lock:          # never in the middle of a read of the log
+            witnesses, quorum = self.witnesses, self.quorum
+            self.client.store.save_kt_state(None)
+            self._load()
+            if witnesses:
+                self.witnesses, self.quorum = witnesses, quorum
+                self._save()
 
     @staticmethod
     def _parse_head(head: dict) -> dict:
@@ -162,6 +177,8 @@ class KeyLog:
             self.available = True
             if not self.client.guest:
                 await self._scan()
+            if not self.broken:
+                await self._check_cosigs(reply.get("cosigs"))
             self._save()
 
     async def _consistent(self, old: dict, new: dict) -> bool:
@@ -355,3 +372,85 @@ class KeyLog:
                 self._fail(text + " (a cabeça dele não é um começo da sua)", evidence)
                 return self.broken
             return None
+
+    # -------------------------------------------------------- witnesses
+
+    def add_witness(self, key: bytes) -> bool:
+        if key in self.witnesses:
+            return False
+        if len(self.witnesses) >= MAX_WITNESSES:
+            raise ValueError(f"no máximo {MAX_WITNESSES} testemunhas")
+        self.witnesses.append(key)
+        self._told_unwitnessed = False
+        self._save()
+        return True
+
+    def remove_witness(self, key: bytes) -> bool:
+        if key not in self.witnesses:
+            return False
+        self.witnesses.remove(key)
+        self.quorum = max(1, min(self.quorum, len(self.witnesses) or 1))
+        self._save()
+        return True
+
+    def set_quorum(self, value: int) -> None:
+        if not 1 <= value <= max(1, len(self.witnesses)):
+            raise ValueError(f"o quórum vai de 1 até o número de testemunhas ({len(self.witnesses)})")
+        self.quorum = value
+        self._told_unwitnessed = False
+        self._save()
+
+    @property
+    def unwitnessed(self) -> bool:
+        """Witnesses are configured and fewer than the quorum vouch for this log."""
+        return bool(self.witnesses) and len(self.witnessed) < self.quorum
+
+    async def _check_cosigs(self, cosigs) -> None:
+        """Each configured witness says which head it saw: ours has to extend it.
+        Called with the lock held, right after a new head was accepted."""
+        self.witnessed = []
+        if not self.witnesses:
+            return
+        now_ms = int(time.time() * 1000)
+        seen: set[bytes] = set()
+        for item in cosigs if isinstance(cosigs, list) else []:
+            try:
+                witness = b64d(item["witness"], 32)
+                size, ts = item["size"], item["ts"]
+                root, sig = b64d(item["root"], 32), b64d(item["sig"], 64)
+                if not isinstance(size, int) or isinstance(size, bool) or not isinstance(ts, int):
+                    continue
+            except MALFORMED:
+                continue
+            if witness not in self.witnesses or witness in seen:
+                continue
+            if not kt.verify_cosign(witness, self.key, size, root, ts, sig):
+                continue                    # not this witness's word: ignored, it just does not count
+            seen.add(witness)
+            mine = self.head
+            evidence = {"witness": b64e(witness), "cosigned": {"size": size, "root": b64e(root), "ts": ts,
+                                                               "sig": b64e(sig)},
+                        "mine": self._dump_head(mine)}
+            name = kt.key_fingerprint(witness)[:16]
+            if size > mine["size"] or (size == mine["size"] and root != mine["root"]):
+                self._fail(f"visão dividida: a testemunha {name}… cossinou um log que não é o que o servidor "
+                           "mostra a você", evidence)
+                return
+            if size < mine["size"]:
+                reply = await self.client.request({"t": "kt_consistency", "old": size, "new": mine["size"]})
+                try:
+                    path = [b64d(p, 32) for p in reply["path"]]
+                except MALFORMED:
+                    path = None
+                if path is None or not kt.verify_consistency(size, mine["size"], root, mine["root"], path):
+                    self._fail(f"visão dividida: o log que o servidor mostra a você não é continuação do que a "
+                               f"testemunha {name}… cossinou", evidence)
+                    return
+            if now_ms - ts <= WITNESS_MAX_AGE * 1000:
+                self.witnessed.append({"witness": b64e(witness), "size": size, "ts": ts})
+        if self.unwitnessed and not self._told_unwitnessed:
+            self._told_unwitnessed = True
+            self.client.sys(f"log de chaves: só {len(self.witnessed)} de {self.quorum} testemunha(s) "
+                            "cossinaram recentemente o log que o servidor mostra a você. Pode ser só uma "
+                            "testemunha fora do ar; se continuar, o servidor pode estar mostrando um log que "
+                            "ninguém mais vê (/log)", "warn")

@@ -23,7 +23,7 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def split_view(server, victims, nick, fake_ik, drop_last=False):
+def split_view(server, victims, nick, fake_ik, drop_last=False, hide_cosigs=False):
     """The server shows ``victims`` another log, signed with the real log key:
     in theirs, ``nick`` has the key of the attacker (or, with ``drop_last``,
     the newest entry is missing). Everybody else sees the real one."""
@@ -49,8 +49,11 @@ def split_view(server, victims, nick, fake_ik, drop_last=False):
             return real["kt_head"](sess, msg)
         _, tree = forked()
         size, root, ts = len(tree), tree.root(), int(time.time() * 1000)
-        return {"key": b64e(server.kt_public), "head": {
+        reply = {"key": b64e(server.kt_public), "head": {
             "size": size, "root": b64e(root), "ts": ts, "sig": b64e(kt.sign_head(server._kt_key, size, root, ts))}}
+        if hide_cosigs is False and hasattr(server, "_kt_cosigs"):
+            reply["cosigs"] = server._kt_cosigs()
+        return reply
 
     def consistency(sess, msg):
         if not victim(sess):
@@ -113,7 +116,7 @@ def test_a_log_hidden_from_someone_is_caught(home):
             dave = await h.client("dave")
             # dave is shown a log without the last entry (it would expose a fake key)
             split_view(h.server, {"dave"}, "nobody", b"\0" * 32, drop_last=True)
-            dave.kt.reset()
+            await dave.kt.reset()
             await dave.kt.sync()
             await carol.kt.sync()
             assert dave.kt.head["size"] == carol.kt.head["size"] - 1
