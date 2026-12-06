@@ -106,7 +106,8 @@ def test_channel_messages_are_e2e(home):
             bob.send_message("#lobby", "recebido")
             await until(lambda: len(messages(carol)) == 2)
             assert messages(bob) == [("alice", "segredo do neon 🔐")]
-            assert messages(carol) == [("alice", "segredo do neon 🔐"), ("Bob", "recebido")]
+            # alice and bob send at the same time: nothing orders two senders' messages
+            assert sorted(messages(carol)) == [("Bob", "recebido"), ("alice", "segredo do neon 🔐")]
             # The server relayed only ciphertext.
             assert not any("segredo" in frame or "recebido" in frame for frame in h.wire)
             assert sum('"t": "msg"' in frame for frame in h.wire) == 2

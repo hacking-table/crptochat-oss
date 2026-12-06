@@ -149,6 +149,34 @@ class Tree:
         return subproof(old, 0, new, True)
 
 
+# ------------------------------------------------------------ compact range
+
+def compact_append(frontier: list[bytes], size: int, leaf: bytes) -> list[bytes]:
+    """Add one leaf to the compact form of a tree of ``size`` leaves.
+
+    The compact form keeps one hash per 1-bit of the size: the roots of the
+    perfect subtrees the tree is made of, largest first. That is enough to get
+    the root after each append, so a monitor can check that the entries it was
+    handed are exactly the ones under a signed head without keeping the tree."""
+    frontier = list(frontier)
+    node, level = leaf, 0
+    while size >> level & 1:
+        node = node_hash(frontier.pop(), node)
+        level += 1
+    frontier.append(node)
+    return frontier
+
+
+def compact_root(frontier: list[bytes]) -> bytes:
+    """Root of the tree given in compact form (RFC 9162 MTH)."""
+    if not frontier:
+        return hashlib.sha256(b"").digest()
+    root = frontier[-1]
+    for node in reversed(frontier[:-1]):
+        root = node_hash(node, root)
+    return root
+
+
 # ------------------------------------------------------------- verification
 
 def verify_inclusion(leaf: bytes, index: int, size: int, proof: list[bytes], root: bytes) -> bool:

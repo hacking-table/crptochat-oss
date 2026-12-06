@@ -793,7 +793,7 @@ quem garante que você fala com a pessoa certa é você:
 - Clientes publicados antes desta mudança mostram a fingerprint antiga em hexadecimal; o
   `/whois` e o `/fp` mostram as duas para comparar com quem ainda não atualizou.
 
-### Transparência de chaves (em andamento)
+### Transparência de chaves
 
 O servidor mantém um **log público, só de acréscimo**, de cada nick registrado
 e da chave dele. É a árvore de Merkle do Certificate Transparency (RFC 9162),
@@ -820,8 +820,39 @@ log. O desenho completo e as próximas fases estão em
 - **`whois` e `prekey_bundle`** já trazem a prova de inclusão (campo `kt`).
 - **Anônimos** não entram no log, porque o nick deles já é derivado da chave.
 
-O cliente ainda **não confere** o log: isso é a fase 2. Até lá, a proteção do
-primeiro contato continua sendo o TOFU e o `/verify` descritos acima.
+**Fase 2: o cliente confere o log.**
+
+- **Chave do log fixada** no primeiro contato, como o certificado. Se ela
+  mudar, o cliente alerta e para de confiar no log.
+- **Cada cabeça nova** precisa ter assinatura válida e ser continuação da
+  última vista neste computador (prova de consistência). Log encolhido,
+  reescrito ou com duas raízes para o mesmo tamanho vira alerta, e as cabeças
+  assinadas ficam guardadas como evidência em `key_log.json`, na pasta de
+  configuração.
+- **Contas registradas leem o log inteiro**, em ordem, ao conectar e a cada
+  10 minutos, e conferem que as entradas batem com a raiz assinada. Isso dá um
+  índice local `nick → primeira chave`:
+  - a **primeira entrada de um nick vale**; uma segunda entrada com outra
+    chave é alerta;
+  - se a segunda entrada for **para o seu nick**, o alerta diz que alguém pode
+    estar se passando por você.
+- **Chave de contato que contradiz o log:** fica bloqueada como uma chave
+  trocada, até você comparar o número de segurança por outro meio e usar
+  `/verify`. Um contato que você já tinha conferido não é bloqueado, mas o
+  cliente avisa que o log tem outra chave para ele.
+- **Chave que não está no log:** fica como "não confirmada" e o cliente
+  avisa.
+- **Sessões anônimas** não leem as entradas: conferem a prova de inclusão que
+  vem no `whois` contra a cabeça assinada.
+- **`/whois`** mostra o que o log diz da chave; **`/log`** mostra a chave do
+  log, quanto já foi conferido e as evidências. `/log reset` esquece a chave
+  fixada, para quando o operador confirmar que refez o servidor.
+- **Servidor sem log:** o cliente avisa uma vez e segue como antes (TOFU e
+  `/verify`).
+
+O que a fase 2 **não** pega: um servidor que mostra **logs diferentes para
+pessoas diferentes** (visão dividida, o S2 do lab com dois servidores). Isso
+exige comparar cabeças entre pessoas, que é a fase 3.
 
 ### Atualizações
 
@@ -1251,6 +1282,7 @@ pinning e a TUI completa em modo headless.
 crptochat/
   crypto.py    primitivas e ratchet
   kt.py        log de transparência de chaves (árvore de Merkle do RFC 9162)
+  ktmonitor.py o lado do cliente: fixa a chave do log, confere cabeças e entradas
   protocol.py  formato de fio (JSON por linha)
   server.py    relay cego + registro de nicks/canais
   stats.py     contadores agregados e socket local do painel

@@ -22,7 +22,7 @@ from textual.message import Message
 from textual.widgets import Input, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
-from . import __version__, crypto
+from . import __version__, crypto, kt as ktlog, ktmonitor
 from . import audio
 from .audio import AudioError, Player, Recorder, sniff
 from .client import ChatClient, ChatError, NeedPassphrase
@@ -181,6 +181,7 @@ HELP = [
     ("/whois nick", "fingerprint e número de segurança de um usuário"),
     ("/verify nick", "confere a chave (ou aceita uma chave que mudou) e marca ✓"),
     ("/fp", "mostra a sua fingerprint"),
+    ("/log [reset]", "log de chaves do servidor: o que este computador conferiu (reset esquece a chave do log)"),
     ("/passwd", "troca a senha que protege a sua chave (chave e nick continuam os mesmos)"),
     ("/search texto  (ou Ctrl+F)", "busca nas conversas abertas (só na memória local)"),
     ("/notify on|off|preview on|off", "notificações do sistema em menção e mensagem direta"),
@@ -203,7 +204,7 @@ REACTIONS = {"+1": "👍", "-1": "👎", "ok": "👌", "kkk": "😂", "haha": "�
 COMMANDS = ["/help", "/menu", "/list", "/create", "/join", "/leave", "/msg", "/query", "/send", "/rec", "/voicemask", "/play", "/stop", "/accept",
             "/reject", "/announce", "/reply", "/react", "/edit", "/del", "/receipts", "/away", "/back", "/friend", "/friends", "/theme", "/update", "/mode", "/chanpass", "/ttl", "/op", "/deop", "/voice", "/devoice",
             "/kick", "/ban", "/unban", "/bans", "/roles", "/policy", "/invite", "/owner", "/gkick", "/gban", "/gunban",
-            "/who", "/whois", "/convite", "/verify", "/unverify", "/fp", "/passwd", "/search", "/notify", "/clear", "/quit"]
+            "/who", "/whois", "/convite", "/verify", "/unverify", "/fp", "/log", "/passwd", "/search", "/notify", "/clear", "/quit"]
 
 _BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
 
@@ -3092,9 +3093,29 @@ class ChatApp(App):
         verified = self.client.store.is_verified(peer.nick)
         self.note(f"{peer.nick} ({state}) · " + ("✓ conferido" if verified else f"não conferido · /verify {peer.nick}"),
                   "ok" if verified else "info")
+        self._kt_line(peer)
         self._fp_line(peer.nick, peer.ik, "  fingerprint")
         self._safety_lines(peer.ik)
         self._info_line("clientes antigos (hex)", crypto.legacy_fingerprint(peer.ik), DIM)
+
+    def _kt_line(self, peer) -> None:
+        """What the server's key log says about this contact's key."""
+        kt = self.client.kt
+        if peer.kt == ktmonitor.OK:
+            where = kt.entry_index(peer.nick)
+            self.note("  log de chaves: ✓ a chave confere com o log" +
+                      (f" (entrada {where})" if where is not None else ""), "ok")
+        elif peer.kt == ktmonitor.CONFLICT:
+            self.note(f"  log de chaves: ⚠ NÃO confere: o log tem outra chave para {peer.nick}"
+                      + ("" if peer.trusted else f" · mensagens bloqueadas até /verify {peer.nick}"), "err")
+        elif peer.kt == ktmonitor.MISSING:
+            self.note(f"  log de chaves: {peer.nick} não está no log do servidor (não confirmada)", "warn")
+        elif kt.broken:
+            self.note(f"  log de chaves: fora de uso ({kt.broken}) · /log", "warn")
+        elif not kt.available:
+            self.note("  log de chaves: este servidor não tem", "info")
+        else:
+            self.note("  log de chaves: ainda não conferida", "info")
 
     async def _ask_secret(self, title: str, confirm: bool, placeholder: str) -> str | None:
         fut = asyncio.get_running_loop().create_future()
@@ -3167,10 +3188,52 @@ class ChatApp(App):
                 ("no", "Não confere / não conferi", "remove a marca ✓"),
             ])], heading="CONFERIR FINGERPRINT",
             hint="compare o número de segurança com o que aparece para a outra pessoa · Esc fecha"))
-        if answer:
+        if answer == "yes" and peer.kt == ktmonitor.CONFLICT and not peer.trusted:
+            # the out-of-band check wins over the server's log: talk again
+            await self.client.accept_logged_conflict(peer.nick)
+            self.note(f"{peer.nick} marcado como conferido ✓ e desbloqueado (a chave continua diferente da "
+                      "que está no log do servidor)", "ok")
+            self.refresh_all()
+        elif answer:
             self.client.store.set_verified(peer.nick, answer == "yes")
             self.note(f"{peer.nick} marcado como " + ("conferido ✓" if answer == "yes" else "não conferido"), "ok")
             self.refresh_all()
+
+    async def cmd_log(self, rest: str):
+        kt = self.client.kt
+        arg = rest.strip().lower()
+        if arg == "reset":
+            answer = await self.ask(ChoiceScreen(
+                "esquecer a chave do log fixada para este servidor e tudo o que foi conferido?", [(None, [
+                    ("no", "Não", "mantém a chave fixada e as evidências"),
+                    ("yes", "Sim, esquecer", "só depois de confirmar com o operador que o servidor foi refeito"),
+                ])], heading="LOG DE CHAVES"))
+            if answer == "yes":
+                kt.reset()
+                await kt.sync()
+                self.note("log de chaves esquecido e lido de novo do zero", "ok")
+            return
+        if arg:
+            raise ChatError("uso: /log [reset]")
+        if "kt" not in self.client.server_caps:
+            self.note("este servidor não tem log de chaves: o primeiro contato depende só do TOFU e do /verify",
+                      "info")
+            return
+        if kt.key:
+            self._info_line("chave do log (SHA-256)", ktlog.key_fingerprint(kt.key))
+        if kt.head:
+            read = "anônimo: confere só as provas do /whois" if self.client.guest else \
+                f"{kt.pos} de {kt.head['size']} entradas conferidas aqui"
+            self.note(f"log com {kt.head['size']} registro(s) · {read}", "info")
+        if kt.broken:
+            self.note(f"⚠ log fora de uso: {kt.broken}", "err")
+        elif kt.usable:
+            self.note("log consistente com tudo o que este computador já viu", "ok")
+        if kt.evidence:
+            self.note(f"{len(kt.evidence)} evidência(s) guardada(s) no key_log.json da pasta de configuração:",
+                      "warn")
+            for item in kt.evidence[-5:]:
+                self.note("  " + clean(str(item.get("what", ""))), "warn")
 
     async def cmd_unverify(self, rest: str):
         nick = rest.strip()

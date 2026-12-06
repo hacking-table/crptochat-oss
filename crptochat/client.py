@@ -27,10 +27,11 @@ import os
 import ssl
 import time
 
-from . import __version__, crypto
+from . import __version__, crypto, ktmonitor
 from .crypto import Chain, CryptoError
 from .p2p import FileTransfers
 from .relayfile import RelayFiles
+from .ktmonitor import KeyLog
 from .mailbox import Mailbox, MailboxError
 from .protocol import (
     MAX_BODY,
@@ -126,6 +127,9 @@ class Peer:
         self.role = "user"      # role on the server: user, mod or admin
         self.away = False
         self._pair: tuple[bytes, bytes] | None = None
+        self.kt = ktmonitor.UNCHECKED   # what the server's key log says about this key
+        self.kt_warned = False
+        self.kt_rechecking = False
 
     # what the current pair of sessions agreed on (see _states)
     @property
@@ -223,6 +227,8 @@ class ChatClient:
         self.public_ip = ""
         self.relay = RelayFiles(self)
         self.mail = Mailbox(self)
+        self.kt = KeyLog(self)                 # what this machine checked of the server's key log
+        self._kt_told_off = False
         self._history_seen: dict[str, _SeenIds] = {}   # per channel, survives reconnects
         self.files = FileTransfers(self, p2p_port, p2p_host,
                                    download_dir or os.path.expanduser("~/Downloads/crptochat"))
@@ -291,12 +297,14 @@ class ChatClient:
                 self.spawn(self._rejoin())
                 self.spawn(self._mail_sync())
                 ping = asyncio.create_task(self._ping_loop())
+                ktl = asyncio.create_task(self._kt_loop())
                 try:
                     await self._read_loop(reader)
                 except (OSError, ProtocolError, asyncio.IncompleteReadError, ValueError):
                     pass
                 finally:
                     ping.cancel()
+                    ktl.cancel()
                     self._on_disconnect()
                 if self._kicked:
                     self.emit("fatal", code="kicked", text=f"sessão encerrada: {self._kicked}")
@@ -395,6 +403,73 @@ class ChatClient:
         except (ChatError, MailboxError, CryptoError, ProtocolError, OSError) as exc:
             if self.online:
                 self.sys(f"caixa postal: {exc}", "warn")
+
+    # ------------------------------------------------ key transparency
+
+    async def _kt_loop(self) -> None:
+        """Read the server's key log now and then, and recheck known contacts."""
+        while True:
+            try:
+                await self.kt.sync()
+            except (ChatError, ProtocolError, OSError) as exc:
+                if self.online:
+                    self.sys(f"log de chaves: {exc}", "warn")
+            if not self.kt.available and "kt" not in self.server_caps and not self._kt_told_off:
+                self._kt_told_off = True
+                self.sys("este servidor não tem log de chaves (transparência): o primeiro contato depende só "
+                         "do TOFU e do /verify", "info")
+            for peer in list(self.peers.values()):
+                self._kt_apply(peer)
+            await asyncio.sleep(ktmonitor.SYNC_INTERVAL)
+
+    def _kt_apply(self, peer: Peer, proof=None, final: bool = False) -> str:
+        """Compare a contact's key with the server's key log and act on it:
+        a key the log contradicts is blocked like a changed key (until /verify);
+        a key the log does not have is only flagged."""
+        if peer.guest or peer.pending_ik is not None:
+            return peer.kt
+        if self.guest:
+            if proof is None:
+                return peer.kt
+            status = self.kt.check_proof(peer.nick, peer.ik, proof)
+        else:
+            status = self.kt.status(peer.nick, peer.ik)
+        if status == ktmonitor.MISSING and not final and not self.guest:
+            # it may have registered after our last read of the log: read again first
+            if not peer.kt_rechecking:
+                peer.kt_rechecking = True
+                self.spawn(self._kt_recheck(peer))
+            return peer.kt
+        peer.kt = status
+        # the user's own decision (/verify, or accepting a changed key) wins over the log
+        chosen = self.store.is_accepted(peer.nick)
+        if status == ktmonitor.CONFLICT and chosen and not peer.kt_warned:
+            peer.kt_warned = True
+            self.sys(f"você aceitou a chave de {peer.nick}, mas o log de chaves do servidor tem outra como a "
+                     f"primeira de {peer.nick}: se não conferiu o número de segurança, confira (/whois "
+                     f"{peer.nick}); o servidor pode estar mostrando uma chave falsa", "warn")
+        elif status == ktmonitor.CONFLICT and not chosen:
+            peer.trusted, peer.dh, peer._pair = False, None, None
+            if not peer.kt_warned:
+                peer.kt_warned = True
+                self.sys(f"ALERTA: a chave que o servidor entregou para {peer.nick} NÃO é a do log de chaves "
+                         f"dele: possível intermediário. Mensagens com {peer.nick} bloqueadas. Compare o número "
+                         f"de segurança por outro meio (/whois {peer.nick}) e use /verify {peer.nick}", "err")
+                self.emit("kt_conflict", nick=peer.nick)
+        elif status == ktmonitor.MISSING and not peer.kt_warned:
+            peer.kt_warned = True
+            self.sys(f"a chave de {peer.nick} não está no log de chaves do servidor: não confirmada. "
+                     f"Confira por outro meio (/whois {peer.nick}, /verify {peer.nick})", "warn")
+        return status
+
+    async def _kt_recheck(self, peer: Peer) -> None:
+        try:
+            await self.kt.sync()
+        except (ChatError, ProtocolError, OSError):
+            pass
+        finally:
+            peer.kt_rechecking = False
+        self._kt_apply(peer, final=True)
 
     async def _ping_loop(self) -> None:
         while True:
@@ -550,6 +625,8 @@ class ChatClient:
                 self.emit("key_changed", nick=nick, old=peer.ik, new=ik)
             return peer
         peer.ik, peer.trusted, peer.pending_ik = ik, True, None
+        if not peer.guest and self._kt_apply(peer) == ktmonitor.CONFLICT and not peer.trusted:
+            return peer
         if user.get("dh") is not None:
             dh = b64d(user["dh"], 32)
             if not crypto.verify(ik, b64d(user.get("dh_sig"), 64), crypto.dh_message(nick, dh)):
@@ -577,11 +654,20 @@ class ChatClient:
             peer = self._learn(reply["user"])
         except (ProtocolError, KeyError, TypeError) as exc:
             raise ChatError("registro de usuário inválido") from exc
+        if (self.guest and not peer.guest and peer.trusted
+                # no proof at all ({}) counts as "not in the log", not as "not checked"
+                and self._kt_apply(peer, proof=reply.get("kt") or {}) == ktmonitor.CONFLICT
+                and not peer.trusted):
+            return peer
         if not reply.get("online"):
             peer.dh = None
         return peer
 
     def _usable(self, peer: Peer) -> Peer:
+        if not peer.trusted and peer.kt == ktmonitor.CONFLICT and peer.pending_ik is None:
+            raise ChatError(f"a chave de {peer.nick} não confere com o log de chaves do servidor: mensagens "
+                            f"bloqueadas. Compare o número de segurança por outro meio e use /verify {peer.nick}",
+                            "kt_conflict")
         if not peer.trusted:
             raise ChatError(f"a chave de {peer.nick} mudou e ainda não foi aceita: mensagens bloqueadas. "
                             f"Confira por outro meio e use /verify {peer.nick}", "untrusted")
@@ -879,6 +965,10 @@ class ChatClient:
                 peer.dropped = True
                 self.sys(f"mensagens de {peer.nick} estão sendo recusadas: a chave dele mudou e você ainda "
                          f"não aceitou (/verify {peer.nick})", "err", "@" + peer.nick)
+            elif not peer.trusted and peer.kt == ktmonitor.CONFLICT and not peer.dropped:
+                peer.dropped = True
+                self.sys(f"mensagens de {peer.nick} estão sendo recusadas: a chave não confere com o log de "
+                         f"chaves do servidor (/whois {peer.nick}, /verify {peer.nick})", "err", "@" + peer.nick)
             if peer.trusted and peer.dh:
                 self._open_direct(peer, body)
         except (ChatError, CryptoError, ProtocolError, KeyError, TypeError, ValueError):
@@ -1388,6 +1478,22 @@ class ChatClient:
         self.store.accept_key(peer.nick, expected, verified)
         peer.ik, peer.pending_ik, peer.warned, peer.dropped = expected, None, False, False
         peer = await self.resolve(peer.nick)        # fresh, signed session key under the new identity
+        self._rekey_channels(peer)
+        return peer
+
+    async def accept_logged_conflict(self, nick: str) -> Peer:
+        """The user compared the safety number out of band and confirms the key the
+        server handed out, even though the key log has another one for the nick."""
+        self.store.set_verified(nick, True)
+        peer = self.peers.get(nick.lower())
+        if peer:
+            peer.dropped = False
+        peer = await self.resolve(nick)
+        if peer.trusted:
+            self._rekey_channels(peer)
+        return peer
+
+    def _rekey_channels(self, peer: Peer) -> None:
         for ch in self.channels.values():
             if ch.joined and peer.key in ch.members:
                 ch.recv.pop(peer.key, None)
@@ -1396,7 +1502,6 @@ class ChatClient:
                     self.send_direct(peer, {"k": "skr", "chan": ch.name})
                 except (ChatError, CryptoError):
                     pass
-        return peer
 
     # -------------------------------------------------- disappearing messages
 
