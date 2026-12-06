@@ -24,7 +24,7 @@ import asyncio
 import time
 
 from . import kt
-from .protocol import b64d, b64e
+from .protocol import ProtocolError, b64d, b64e
 
 # What a binding looks like to the client, as seen from the log.
 OK = "ok"                 # the log has this key as the (first) key of the nick
@@ -32,6 +32,9 @@ CONFLICT = "conflict"     # the log has another key for the nick
 MISSING = "missing"       # the log does not have the nick at all
 UNCHECKED = "unchecked"   # not known yet (anonymous session without proof, log not read)
 OFF = "off"               # this server has no log, or the log already proved bad
+
+# what bad data from the server, a peer or a damaged file raises (b64d raises ProtocolError)
+MALFORMED = (KeyError, TypeError, ValueError, ProtocolError)
 
 MAX_EVIDENCE = 20
 SYNC_INTERVAL = 600       # seconds between two reads of the log while connected
@@ -58,7 +61,7 @@ class KeyLog:
             self.index = {str(n): (int(v[0]), b64d(v[1], 32)) for n, v in dict(s.get("index", {})).items()}
             self.broken = s.get("broken")
             self.evidence = list(s.get("evidence", []))[-MAX_EVIDENCE:]
-        except (KeyError, TypeError, ValueError):
+        except MALFORMED:
             # a damaged local file: start over (the server is checked again from scratch)
             self.key, self.head, self.pos, self.frontier, self.index = None, None, 0, [], {}
             self.broken, self.evidence = None, []
@@ -133,7 +136,7 @@ class KeyLog:
             try:
                 key = b64d(reply["key"], 32)
                 head = self._parse_head(reply["head"])
-            except (KeyError, TypeError, ValueError):
+            except MALFORMED:
                 self._fail("o servidor mandou uma cabeça do log malformada", {"head": str(reply)[:300]})
                 return
             if self.key is None:
@@ -166,7 +169,7 @@ class KeyLog:
         reply = await self.client.request({"t": "kt_consistency", "old": old["size"], "new": new["size"]})
         try:
             path = [b64d(p, 32) for p in reply["path"]]
-        except (KeyError, TypeError, ValueError):
+        except MALFORMED:
             path = None
         if path is None or not kt.verify_consistency(old["size"], new["size"], old["root"], new["root"], path):
             self._fail("o log foi reescrito: a cabeça nova não é continuação da que este computador já viu", evidence)
@@ -188,7 +191,7 @@ class KeyLog:
                 try:
                     data = b64d(item)
                     nick, ik, _day = kt.parse_entry(data)
-                except (TypeError, ValueError):
+                except MALFORMED:
                     self._fail("entrada malformada no log", {"index": self.pos})
                     return
                 self.frontier = kt.compact_append(self.frontier, self.pos, kt.leaf_hash(data))
@@ -254,7 +257,7 @@ class KeyLog:
             entry_nick, entry_ik, _day = kt.parse_entry(data)
             index, size = proof["i"], proof["size"]
             path = [b64d(p, 32) for p in proof["path"]]
-        except (KeyError, TypeError, ValueError):
+        except MALFORMED:
             return MISSING
         if entry_nick != nick.lower() or size != self.head["size"] or not isinstance(index, int):
             return UNCHECKED

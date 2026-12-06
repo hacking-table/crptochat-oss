@@ -298,3 +298,51 @@ def test_the_interface_shows_what_the_log_says(home):
             assert any("3 de 3 entradas" in ln for ln in lines(app))
         await world.stop()
     run(main())
+
+
+def test_malformed_data_is_handled_not_raised(home):
+    """b64d raises ProtocolError (not a ValueError): bad base64 from the server,
+    in a proof or in the local file must still be caught."""
+    async def main():
+        async with Harness(home) as h:
+            alice = await h.client("alice")
+            await synced(alice)
+            ik = alice.identity.ik
+            for proof in ({"entry": "!!", "i": 0, "size": 1, "path": []},
+                          {"entry": b64e(kt.entry("alice", ik, 0)), "i": 0, "size": 1, "path": ["!!"]}):
+                assert alice.kt.check_proof("alice", ik, proof) == ktmonitor.MISSING
+
+            head = dict(h.server.kt_head)
+            head["root"] = "não é base64"
+            h.server.kt_head = head
+            await alice.kt.sync()
+            assert alice.kt.broken == "o servidor mandou uma cabeça do log malformada"
+
+            # a damaged key_log.json: the client starts over instead of failing to start
+            path = os.path.join(config_dir(), "key_log.json")
+            with open(path) as fh:     # noqa: ASYNC230 - a test
+                data = json.load(fh)
+            data[alice.store.server_id]["frontier"] = ["!!"]
+            with open(path, "w") as fh:     # noqa: ASYNC230 - a test
+                json.dump(data, fh)
+            fresh = ktmonitor.KeyLog(alice)
+            assert fresh.key is None and fresh.pos == 0
+    run(main())
+
+
+def test_malformed_entries_put_the_log_out_of_use(home):
+    async def main():
+        async with Harness(home) as h:
+            alice = await h.client("alice")
+            await h.client("bob")
+            real = h.server._op_kt_entries
+
+            def bad(sess, msg):
+                reply = real(sess, msg)
+                reply["entries"] = ["!!" for _ in reply["entries"]]
+                return reply
+            h.server._op_kt_entries = bad
+            alice.kt.reset()
+            await alice.kt.sync()
+            assert alice.kt.broken == "entrada malformada no log"
+    run(main())
