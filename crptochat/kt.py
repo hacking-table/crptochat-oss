@@ -1,0 +1,234 @@
+"""Key transparency (docs/adr/0001-transparencia-de-chaves.md).
+
+An append-only, public log of the bindings ``nick -> identity key``, as a
+Merkle tree in the format of Certificate Transparency (RFC 9162, section 2.1):
+SHA-256, leaves prefixed with 0x00 and inner nodes with 0x01. The server signs
+the head of the tree (size, root, time) with an Ed25519 key of its own, so
+two heads that cannot both be true are evidence anyone can check.
+
+Nothing here is new cryptography: the tree, its proofs and their
+verification follow the RFC step by step, and the signature is the same
+Ed25519 used everywhere else in the project.
+
+The first entry of a nick is the only valid one: the server never accepts
+another key for a registered nick, so a second entry for the same nick is, by
+itself, proof that the server misbehaved.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+
+from . import crypto
+
+ENTRY_TAG = b"kt1"
+HEAD_TAG = b"crptochat kt head v1\x00"
+LEAF_PREFIX = b"\x00"
+NODE_PREFIX = b"\x01"
+HASH_LEN = 32
+MAX_NICK = 255
+DAY = 86400
+
+
+# ------------------------------------------------------------------ entries
+
+def entry(nick_lower: str, ik: bytes, created: int) -> bytes:
+    """The bytes of one log entry: the binding and the day it was made (not the
+    hour, which would say more than the log needs to)."""
+    name = nick_lower.encode()
+    if not name or len(name) > MAX_NICK or nick_lower != nick_lower.lower():
+        raise ValueError("nick inválido para o log")
+    if len(ik) != 32:
+        raise ValueError("chave de identidade inválida")
+    return ENTRY_TAG + bytes([len(name)]) + name + ik + struct.pack(">I", max(created, 0) // DAY)
+
+
+def parse_entry(data: bytes) -> tuple[str, bytes, int]:
+    """(nick_lower, ik, day) of an entry, or ValueError."""
+    if len(data) < len(ENTRY_TAG) + 1 or not data.startswith(ENTRY_TAG):
+        raise ValueError("entrada do log inválida")
+    size = data[len(ENTRY_TAG)]
+    start = len(ENTRY_TAG) + 1
+    if size == 0 or len(data) != start + size + 32 + 4:
+        raise ValueError("entrada do log inválida")
+    nick = data[start:start + size].decode()
+    if nick != nick.lower():
+        raise ValueError("entrada do log inválida")
+    ik = data[start + size:start + size + 32]
+    (day,) = struct.unpack(">I", data[start + size + 32:])
+    return nick, ik, day
+
+
+# --------------------------------------------------------------------- tree
+
+def leaf_hash(data: bytes) -> bytes:
+    return hashlib.sha256(LEAF_PREFIX + data).digest()
+
+
+def node_hash(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(NODE_PREFIX + left + right).digest()
+
+
+def _split(n: int) -> int:
+    """The largest power of two smaller than n (n > 1)."""
+    return 1 << ((n - 1).bit_length() - 1)
+
+
+class Tree:
+    """The Merkle tree over a list of leaf hashes that only ever grows.
+
+    A subtree [start, end) never changes once its leaves exist, so its hash is
+    computed once and kept."""
+
+    def __init__(self, leaves: list[bytes] | None = None):
+        self.leaves: list[bytes] = list(leaves or [])
+        self._cache: dict[tuple[int, int], bytes] = {}
+
+    def __len__(self) -> int:
+        return len(self.leaves)
+
+    def append(self, leaf: bytes) -> int:
+        self.leaves.append(leaf)
+        return len(self.leaves) - 1
+
+    def _mth(self, start: int, end: int) -> bytes:
+        n = end - start
+        if n == 0:
+            return hashlib.sha256(b"").digest()
+        if n == 1:
+            return self.leaves[start]
+        key = (start, end)
+        cached = self._cache.get(key)
+        if cached is None:
+            k = _split(n)
+            cached = self._cache[key] = node_hash(self._mth(start, start + k), self._mth(start + k, end))
+        return cached
+
+    def root(self, size: int | None = None) -> bytes:
+        size = len(self) if size is None else size
+        if not 0 <= size <= len(self):
+            raise ValueError("tamanho fora do log")
+        return self._mth(0, size)
+
+    def inclusion_proof(self, index: int, size: int | None = None) -> list[bytes]:
+        """PATH(m, D[n]) of RFC 9162 section 2.1.3.1."""
+        size = len(self) if size is None else size
+        if not 0 <= index < size <= len(self):
+            raise ValueError("índice fora do log")
+
+        def path(m: int, start: int, end: int) -> list[bytes]:
+            n = end - start
+            if n == 1:
+                return []
+            k = _split(n)
+            if m < k:
+                return path(m, start, start + k) + [self._mth(start + k, end)]
+            return path(m - k, start + k, end) + [self._mth(start, start + k)]
+
+        return path(index, 0, size)
+
+    def consistency_proof(self, old: int, new: int | None = None) -> list[bytes]:
+        """PROOF(m, D[n]) of RFC 9162 section 2.1.4.1; empty when there is
+        nothing to prove (an empty or identical old tree)."""
+        new = len(self) if new is None else new
+        if not 0 <= old <= new <= len(self):
+            raise ValueError("tamanhos fora do log")
+        if old in (0, new):
+            return []
+
+        def subproof(m: int, start: int, end: int, whole: bool) -> list[bytes]:
+            n = end - start
+            if m == n:
+                return [] if whole else [self._mth(start, end)]
+            k = _split(n)
+            if m <= k:
+                return subproof(m, start, start + k, whole) + [self._mth(start + k, end)]
+            return subproof(m - k, start + k, end, False) + [self._mth(start, start + k)]
+
+        return subproof(old, 0, new, True)
+
+
+# ------------------------------------------------------------- verification
+
+def verify_inclusion(leaf: bytes, index: int, size: int, proof: list[bytes], root: bytes) -> bool:
+    """RFC 9162 section 2.1.3.2: is ``leaf`` (a leaf hash) at ``index`` of the
+    tree of ``size`` leaves whose root is ``root``?"""
+    if not 0 <= index < size or any(len(p) != HASH_LEN for p in proof):
+        return False
+    fn, sn, r = index, size - 1, leaf
+    for p in proof:
+        if sn == 0:
+            return False
+        if fn & 1 or fn == sn:
+            r = node_hash(p, r)
+            while not fn & 1 and fn != 0:
+                fn >>= 1
+                sn >>= 1
+        else:
+            r = node_hash(r, p)
+        fn >>= 1
+        sn >>= 1
+    return sn == 0 and r == root
+
+
+def verify_consistency(old: int, new: int, old_root: bytes, new_root: bytes, proof: list[bytes]) -> bool:
+    """RFC 9162 section 2.1.4.2: is the tree of ``new`` leaves an extension of
+    the tree of ``old`` leaves (same first ``old`` leaves, nothing rewritten)?"""
+    if not 0 <= old <= new or any(len(p) != HASH_LEN for p in proof):
+        return False
+    if old == new:
+        return not proof and old_root == new_root
+    if old == 0:
+        return not proof      # an empty tree is a prefix of every tree
+    if not proof:
+        return False
+    path = list(proof)
+    if old & (old - 1) == 0:          # an exact power of two: the old root is a node of the new tree
+        path.insert(0, old_root)
+    fn, sn = old - 1, new - 1
+    while fn & 1:
+        fn >>= 1
+        sn >>= 1
+    fr = sr = path[0]
+    for c in path[1:]:
+        if sn == 0:
+            return False
+        if fn & 1 or fn == sn:
+            fr = node_hash(c, fr)
+            sr = node_hash(c, sr)
+            while not fn & 1 and fn != 0:
+                fn >>= 1
+                sn >>= 1
+        else:
+            sr = node_hash(sr, c)
+        fn >>= 1
+        sn >>= 1
+    return fr == old_root and sr == new_root and sn == 0
+
+
+# -------------------------------------------------------------------- heads
+
+def head_message(size: int, root: bytes, timestamp_ms: int) -> bytes:
+    """What the log key signs: domain tag, size, root and time (milliseconds)."""
+    if len(root) != HASH_LEN or size < 0 or timestamp_ms < 0:
+        raise ValueError("cabeça inválida")
+    return HEAD_TAG + struct.pack(">Q", size) + root + struct.pack(">Q", timestamp_ms)
+
+
+def sign_head(key, size: int, root: bytes, timestamp_ms: int) -> bytes:
+    return crypto.sign(key, head_message(size, root, timestamp_ms))
+
+
+def verify_head(log_key: bytes, size: int, root: bytes, timestamp_ms: int, signature: bytes) -> bool:
+    try:
+        message = head_message(size, root, timestamp_ms)
+    except ValueError:
+        return False
+    return crypto.verify(log_key, signature, message)
+
+
+def key_fingerprint(log_key: bytes) -> str:
+    """SHA-256 of the log's public key, in hex: what an operator publishes next
+    to the certificate fingerprint."""
+    return hashlib.sha256(log_key).hexdigest()

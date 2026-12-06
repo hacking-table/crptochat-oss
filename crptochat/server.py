@@ -27,7 +27,7 @@ import time
 from collections import Counter, deque
 
 from . import __version__
-from . import crypto
+from . import crypto, kt
 from .ratelimit import Bucket, Limits, SessionLimits, Strikes, recall, remember
 from .protocol import (
     DEFAULT_PORT,
@@ -129,6 +129,12 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value BLOB
 );
+CREATE TABLE IF NOT EXISTS kt_log (
+    idx        INTEGER PRIMARY KEY,
+    nick_lower TEXT NOT NULL,
+    entry      BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kt_log_nick ON kt_log (nick_lower, idx);
 """
 
 # Columns added after the first release (existing databases are upgraded).
@@ -146,7 +152,8 @@ MIGRATIONS = [
 
 # Optional features this server speaks, announced in the welcome frame so
 # that newer clients can adapt to older servers and the other way round.
-CAPS = {"ratelimit", "ttl", "relayfile", "history", "mailbox", "announce"}
+CAPS = {"ratelimit", "ttl", "relayfile", "history", "mailbox", "announce", "kt"}
+KT_ENTRIES_MAX = 256           # entries per kt_entries request
 MAX_ANNOUNCEMENTS = 10          # pinned notices shown in #lobby at the same time
 ANNOUNCE_TEXT = 500
 ANNOUNCE_LEVELS = ("info", "important")
@@ -321,6 +328,7 @@ class Server:
         self.ip_left: dict[str, float] = {}
         row = self.db.execute("SELECT value FROM meta WHERE key='client_repo'").fetchone()
         self.client_repo = row[0] if row else None    # where clients should look for updates
+        self._kt_open()
         self.db.commit()
         self.sessions: dict[str, Session] = {}
         self.members: dict[str, dict[str, Session]] = {}
@@ -861,7 +869,10 @@ class Server:
                 self._record_registration(sess.ip, now)
                 self.db.execute("INSERT INTO users (nick_lower, nick, ik, created) VALUES (?,?,?,?)",
                                 (key, nick, ik, now))
+                # the binding enters the public log in the same transaction
+                leaf = self._kt_record(key, ik, now)
                 self.db.commit()
+                self._kt_publish(leaf)
                 registered = True
 
         old = self.sessions.get(key)
@@ -881,14 +892,20 @@ class Server:
             raise Refuse("bad_nick", "nickname inválido")
         other = self.sessions.get(nick.lower())
         if other:
-            return {"user": other.public(), "online": True}
-        row = self.db.execute("SELECT nick, ik, role FROM users WHERE nick_lower=?", (nick.lower(),)).fetchone()
-        if not row:
-            raise Refuse("no_user", f"nickname '{nick}' não existe")
-        user = {"nick": row[0], "ik": b64e(bytes(row[1]))}
-        if row[2] != "user":
-            user["role"] = row[2]
-        return {"user": user, "online": False}
+            reply = {"user": other.public(), "online": True}
+        else:
+            row = self.db.execute("SELECT nick, ik, role FROM users WHERE nick_lower=?", (nick.lower(),)).fetchone()
+            if not row:
+                raise Refuse("no_user", f"nickname '{nick}' não existe")
+            user = {"nick": row[0], "ik": b64e(bytes(row[1]))}
+            if row[2] != "user":
+                user["role"] = row[2]
+            reply = {"user": user, "online": False}
+        if not is_guest_nick(nick):
+            proof = self._kt_proof(nick.lower())     # where this binding is in the public log
+            if proof is not None:
+                reply["kt"] = proof
+        return reply
 
     def _op_direct(self, sess: Session, msg: dict) -> None:
         to, body = msg.get("to"), msg.get("body")
@@ -1499,6 +1516,97 @@ class Server:
     # The server keeps only the recipient, the time and the opaque envelope:
     # who wrote it travels inside, end to end.
 
+    # Key transparency (docs/adr/0001-transparencia-de-chaves.md): every
+    # registered binding nick -> ik goes into an append-only Merkle log (RFC
+    # 9162) whose head is signed by a key of the log, so that clients and
+    # auditors can check that nobody was handed a key the log does not show,
+    # and that the log was never rewritten.
+
+    def _kt_open(self) -> None:
+        row = self.db.execute("SELECT value FROM meta WHERE key='kt_key'").fetchone()
+        if row:
+            self._kt_key = crypto.ed_from_seed(bytes(row[0]))
+        else:
+            self._kt_key = crypto.ed_generate()
+            self.db.execute("INSERT INTO meta VALUES ('kt_key', ?)", (crypto.ed_seed(self._kt_key),))
+        self.kt_public = crypto.ed_pub(self._kt_key)
+        self.kt = kt.Tree()
+        for idx, entry in self.db.execute("SELECT idx, entry FROM kt_log ORDER BY idx"):
+            if idx != len(self.kt):
+                raise RuntimeError("log de chaves com buraco: o banco foi alterado à mão")
+            self.kt.append(kt.leaf_hash(bytes(entry)))
+        # Accounts the log does not have yet: all of them on the first start with
+        # the log, or any registered while an older version of the server ran.
+        missing = self.db.execute(
+            "SELECT nick_lower, ik, created FROM users WHERE nick_lower NOT IN (SELECT nick_lower FROM kt_log) "
+            "ORDER BY created, nick_lower").fetchall()
+        for nick_lower, ik, created in missing:
+            self.kt.append(self._kt_record(nick_lower, bytes(ik), created))
+        self._kt_sign()
+
+    def _kt_record(self, nick_lower: str, ik: bytes, created: int) -> bytes:
+        """Write the next entry of the log (the caller commits) and return its leaf hash."""
+        entry = kt.entry(nick_lower, ik, created)
+        self.db.execute("INSERT INTO kt_log (idx, nick_lower, entry) VALUES (?,?,?)",
+                        (len(self.kt), nick_lower, entry))
+        return kt.leaf_hash(entry)
+
+    def _kt_publish(self, leaf: bytes) -> None:
+        self.kt.append(leaf)
+        self._kt_sign()
+
+    def _kt_sign(self) -> None:
+        size, root, ts = len(self.kt), self.kt.root(), int(time.time() * 1000)
+        self.kt_head = {"size": size, "root": b64e(root), "ts": ts,
+                        "sig": b64e(kt.sign_head(self._kt_key, size, root, ts))}
+
+    def _kt_proof(self, nick_lower: str) -> dict | None:
+        """Where the (first, and only valid) entry of a nick is, with its inclusion
+        proof against the current head; None if the log has no entry for it."""
+        row = self.db.execute("SELECT idx, entry FROM kt_log WHERE nick_lower=? ORDER BY idx LIMIT 1",
+                              (nick_lower,)).fetchone()
+        if not row:
+            return None
+        size = self.kt_head["size"]
+        return {"i": row[0], "entry": b64e(bytes(row[1])), "size": size,
+                "path": [b64e(p) for p in self.kt.inclusion_proof(row[0], size)]}
+
+    @staticmethod
+    def _kt_int(msg: dict, field: str) -> int:
+        value = msg.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise Refuse("bad_request", f"campo {field} inválido")
+        return value
+
+    def _op_kt_head(self, sess: Session, msg: dict) -> dict:
+        return {"head": self.kt_head, "key": b64e(self.kt_public)}
+
+    def _op_kt_proof(self, sess: Session, msg: dict) -> dict:
+        nick = msg.get("nick")
+        if not valid_nick(nick) or is_guest_nick(nick):
+            raise Refuse("bad_nick", "nickname inválido")
+        proof = self._kt_proof(nick.lower())
+        if proof is None:
+            raise Refuse("no_user", f"nickname '{nick}' não está no log de chaves")
+        return {"kt": proof}
+
+    def _op_kt_consistency(self, sess: Session, msg: dict) -> dict:
+        old, new = self._kt_int(msg, "old"), self._kt_int(msg, "new")
+        if old > new or new > self.kt_head["size"]:
+            raise Refuse("bad_request", "tamanhos fora do log")
+        return {"path": [b64e(p) for p in self.kt.consistency_proof(old, new)]}
+
+    def _op_kt_entries(self, sess: Session, msg: dict) -> dict:
+        # the whole list of registered nicks: only for registered accounts
+        self._registered(sess, "o log de chaves")
+        start = self._kt_int(msg, "start")
+        size = self.kt_head["size"]
+        if start > size:
+            raise Refuse("bad_request", "início fora do log")
+        rows = self.db.execute("SELECT entry FROM kt_log WHERE idx>=? AND idx<? ORDER BY idx",
+                               (start, min(size, start + KT_ENTRIES_MAX))).fetchall()
+        return {"start": start, "size": size, "entries": [b64e(bytes(r[0])) for r in rows]}
+
     def _registered(self, sess: Session, what: str) -> None:
         if sess.guest:
             raise Refuse("denied", f"anônimos não usam {what}: registre um nickname")
@@ -1564,6 +1672,9 @@ class Server:
         sess.bundles.append(now)
         reply = {"user": {"nick": user[0], "ik": b64e(bytes(user[1]))},
                  "spk_id": row[0], "spk": b64e(bytes(row[1])), "spk_sig": b64e(bytes(row[2])), "opk": None}
+        proof = self._kt_proof(nick.lower())
+        if proof is not None:
+            reply["kt"] = proof
         if row[3] is not None:
             reply.update(kem=b64e(bytes(row[3])), kem_sig=b64e(bytes(row[4])))
         opk = self.db.execute("SELECT key_id, pub FROM onetime_keys WHERE nick_lower=? ORDER BY key_id LIMIT 1",
@@ -2023,6 +2134,8 @@ async def _amain(args) -> None:
         print(f"  TLS 1.3 ativo · fingerprint do certificado (SHA-256):\n  \033[38;5;51m{cert_fingerprint(cert)}\033[0m")
     else:
         print("  \033[38;5;214mTLS desativado\033[0m: o conteúdo continua E2EE, mas metadados trafegam em claro")
+    print(f"  log de chaves: {server.kt_head['size']} registro(s) · chave do log (SHA-256):\n"
+          f"  \033[38;5;51m{kt.key_fingerprint(server.kt_public)}\033[0m")
     gate = None
     gate_exc = None
     if args.ws_port is not None:
