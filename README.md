@@ -793,6 +793,36 @@ quem garante que você fala com a pessoa certa é você:
 - Clientes publicados antes desta mudança mostram a fingerprint antiga em hexadecimal; o
   `/whois` e o `/fp` mostram as duas para comparar com quem ainda não atualizou.
 
+### Transparência de chaves (em andamento)
+
+O servidor mantém um **log público, só de acréscimo**, de cada nick registrado
+e da chave dele. É a árvore de Merkle do Certificate Transparency (RFC 9162),
+com a cabeça (tamanho, raiz e hora) assinada por uma chave Ed25519 do próprio
+log. O desenho completo e as próximas fases estão em
+[`docs/adr/0001-transparencia-de-chaves.md`](docs/adr/0001-transparencia-de-chaves.md).
+
+**O que já existe: a fase 1, só no servidor.**
+
+- **Registro:** o nick entra no log na mesma transação em que é criado. Ao
+  atualizar o servidor, as contas que já existiam entram no log uma vez, na
+  ordem de registro.
+- **Conteúdo de cada entrada:** nick, chave e **dia** do registro. A hora não
+  entra.
+- **Chave do log:** gerada na primeira vez que o servidor sobe e guardada no
+  `registry.db`. O banner mostra a fingerprint dela (`log de chaves: …`) para o
+  operador publicar junto com a do certificado.
+- **Operações:**
+  - `kt_head`: a cabeça assinada e a chave do log;
+  - `kt_proof {nick}`: prova de inclusão da entrada do nick;
+  - `kt_consistency {old, new}`: prova de que o log só cresceu;
+  - `kt_entries {start}`: as entradas em ordem, até 256 por pedido, só para
+    contas registradas.
+- **`whois` e `prekey_bundle`** já trazem a prova de inclusão (campo `kt`).
+- **Anônimos** não entram no log, porque o nick deles já é derivado da chave.
+
+O cliente ainda **não confere** o log: isso é a fase 2. Até lá, a proteção do
+primeiro contato continua sendo o TOFU e o `/verify` descritos acima.
+
 ### Atualizações
 
 O binário procura versão nova sozinho ao conectar e, depois, a cada 6 horas
@@ -1220,6 +1250,7 @@ pinning e a TUI completa em modo headless.
 ```
 crptochat/
   crypto.py    primitivas e ratchet
+  kt.py        log de transparência de chaves (árvore de Merkle do RFC 9162)
   protocol.py  formato de fio (JSON por linha)
   server.py    relay cego + registro de nicks/canais
   stats.py     contadores agregados e socket local do painel
