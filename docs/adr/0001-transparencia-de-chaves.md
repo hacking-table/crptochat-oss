@@ -74,7 +74,7 @@ Nenhuma muda o que já existe. Clientes antigos simplesmente não as chamam.
 |---|---|
 | `kt_head` | a cabeça assinada mais recente e a chave pública do log |
 | `kt_proof {nick}` | índice da entrada do nick, prova de inclusão na cabeça atual |
-| `kt_consistency {from, to}` | prova de consistência entre dois tamanhos (RFC 9162) |
+| `kt_consistency {old, new}` | prova de consistência entre dois tamanhos (RFC 9162) |
 | `kt_entries {start, end}` | entradas em faixa, limitada, para monitorar o log pela cauda |
 
 O `whois` e o `prekey_bundle` passam a trazer a prova de inclusão junto
