@@ -260,3 +260,10 @@ def key_fingerprint(log_key: bytes) -> str:
     """SHA-256 of the log's public key, in hex: what an operator publishes next
     to the certificate fingerprint."""
     return hashlib.sha256(log_key).hexdigest()
+
+
+if __name__ == "__main__":       # python -m crptochat.kt audit ...
+    import sys
+
+    from .ktaudit import main
+    sys.exit(main())

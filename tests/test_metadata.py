@@ -34,14 +34,20 @@ def test_short_and_long_messages_look_the_same(home):
             await alice.join("#lobby")
             await bob.join("#lobby")
             await until(lambda: "bob" in alice.channels["#lobby"].recv and "alice" in bob.channels["#lobby"].recv)
+            # the first message to a channel in a session (then one an hour) carries the
+            # signed head of the key log, so it is bigger whatever the text: that says
+            # when, not what. The texts are measured after it.
+            await alice.kt.sync()
+            alice.send_message("#lobby", "oi")
             texts = ["ok", "sim", "chego em 10 min, me espera",
                      "x" * 60, "y" * 90]
             for text in texts:
                 alice.send_message("#lobby", text)
-            await until(lambda: len(messages(bob)) == len(texts))
+            await until(lambda: len(messages(bob)) == len(texts) + 1)
             frames = [json.loads(f) for f in h.wire]
             sizes = [len(f["body"]) for f in frames if f.get("t") == "msg"]
-            assert len(sizes) == len(texts)
+            first, sizes = sizes[0], sizes[1:]
+            assert len(sizes) == len(texts) and first > sizes[0]
             assert len(set(sizes[:3])) == 1           # "ok" and a 26-character sentence: same size
             assert sizes[3] == sizes[4] > sizes[0]    # 60 and 90 characters: the next bucket, together
     run(main())

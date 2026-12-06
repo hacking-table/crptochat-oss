@@ -25,11 +25,13 @@ python3 lab/redteam/attacks.py s2 s5    # só alguns
 | S7 | Reenviar uma mensagem de canal (aberto e privado) | Exibida uma vez. |
 | S2b | O MITM do S2 num servidor só, com o log de chaves: a chave falsa de bob não é a do log | Recusado (`kt_conflict`): mensagens bloqueadas até `/verify`. Se o servidor publicar a chave falsa no log para ela passar, o próprio bob recebe o alerta de outra chave para o nick dele. |
 | S8 | Reescrever uma entrada já publicada do log e continuar assinando | O cliente que já tinha uma cabeça recusa a nova (sem prova de consistência), para de usar o log e guarda as duas cabeças como evidência. |
+| S9 | Visão dividida: mostrar a alice um log próprio (assinado pela chave do log) com a chave falsa de bob, e o verdadeiro para os outros | Sozinha, alice não percebe. Na primeira mensagem de carol, que leva cifrada a cabeça que ela viu, alice compara e acusa a visão dividida, com as duas cabeças assinadas como prova. |
 | S10 | Entregar a chave sem a prova do log (sessão anônima) | A chave fica "não confirmada" e o cliente avisa. |
 
-O S2 continua funcionando porque usa **dois servidores**, um para cada lado:
-para o log de chaves é a visão dividida (cada pessoa vê um log diferente), que
-só a comparação de cabeças entre pessoas pega, na fase 3 da
+O S2 continua funcionando porque usa **dois servidores**, um para cada lado, e
+o atacante repassa as mensagens: a cabeça que viaja dentro delas passa por ele,
+que a troca. Comparar cabeças só pega a visão dividida com **outras** pessoas
+(o S9) ou com um auditor (`python -m crptochat.kt audit`); veja a
 [ADR 0001](../../docs/adr/0001-transparencia-de-chaves.md). Num servidor só, o
 mesmo ataque é o S2b, que o log já bloqueia.
 

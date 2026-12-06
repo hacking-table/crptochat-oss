@@ -14,8 +14,11 @@ What this machine checks of the server's public log of nick -> key bindings:
 Anonymous clients cannot read the entries; they check the inclusion proof
 that comes with ``whois`` against the signed head instead.
 
-What it does not catch yet: a server that shows different logs to different
-people (split view). Comparing heads with other people is phase 3.
+Split view (a server showing different logs to different people) is caught by
+gossip: now and then a message, encrypted end to end, carries the last head the
+sender saw. Two heads signed by the same log key that are not one the
+continuation of the other are proof, and need nobody's word. The same check
+runs on heads published by an auditor (``python -m crptochat.kt audit``).
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ MALFORMED = (KeyError, TypeError, ValueError, ProtocolError)
 
 MAX_EVIDENCE = 20
 SYNC_INTERVAL = 600       # seconds between two reads of the log while connected
+GOSSIP_EVERY = 3600       # seconds between two heads sent to the same contact or channel (unless it grew)
+GOSSIP_CHECK_EVERY = 60   # seconds between two checks of heads received from the same person
 
 
 class KeyLog:
@@ -46,6 +51,9 @@ class KeyLog:
         self.available = False           # the server announced the log and answered
         self._lock = asyncio.Lock()
         self._said: set[str] = set()      # alerts about our own nick already shown in this run
+        self._gossiped: dict[str, tuple[int, float]] = {}   # target -> (size sent, when)
+        self._heard: dict[str, float] = {}                  # who sent a head -> when it was checked
+        self._other_keys: set[bytes] = set()                 # other log keys people said they see
         self._load()
 
     # ------------------------------------------------------------ state
@@ -264,3 +272,86 @@ class KeyLog:
         if not kt.verify_inclusion(kt.leaf_hash(data), index, size, path, self.head["root"]):
             return MISSING
         return OK if entry_ik == ik else CONFLICT
+
+    # ---------------------------------------------------------- gossip
+
+    def head_for(self, target: str) -> dict | None:
+        """The head to attach to a message to ``target`` ("#chan" or "@nick"),
+        when one is due: the first message of the session, then once an hour or
+        when the log grew. A log already out of use here still sends its last
+        head: it carries the log's signature and helps the others catch it too."""
+        if not self.available or self.head is None or self.key is None:
+            return None
+        now = time.monotonic()
+        last = self._gossiped.get(target)
+        if last and last[0] == self.head["size"] and now - last[1] < GOSSIP_EVERY:
+            return None
+        self._gossiped[target] = (self.head["size"], now)
+        return {"key": b64e(self.key), **self._dump_head(self.head)}
+
+    def heard(self, nick: str, data) -> None:
+        """A head that came inside a message from ``nick``: check it in the background."""
+        if not self.usable or self.head is None or not isinstance(data, dict):
+            return
+        now = time.monotonic()
+        if now - self._heard.get(nick.lower(), -GOSSIP_CHECK_EVERY) < GOSSIP_CHECK_EVERY:
+            return
+        self._heard[nick.lower()] = now
+        self.client.spawn(self._check_heard(nick, data))
+
+    async def _check_heard(self, nick: str, data: dict) -> None:
+        try:
+            await self.compare(data, f"{nick} (numa mensagem cifrada)")
+        except Exception as exc:      # noqa: BLE001 - a peer's message must never break the client
+            self.client.sys(f"log de chaves: não deu para conferir a cabeça que {nick} mandou ({exc})", "info")
+
+    async def compare(self, data: dict, who: str) -> str | None:
+        """Compare a head someone else saw with ours. Returns the failure, if any.
+
+        Only heads signed by the pinned log key count: anybody can sign a head
+        with a key of their own, so another key is only a warning."""
+        try:
+            key = b64d(data["key"], 32)
+            head = self._parse_head(data)
+        except MALFORMED:
+            return None
+        if self.key is None or not self.usable:
+            return None
+        if key != self.key:
+            if kt.verify_head(key, head["size"], head["root"], head["ts"], head["sig"]) \
+                    and key not in self._other_keys:
+                self._other_keys.add(key)
+                self.client.sys(f"log de chaves: {who} vê este servidor com OUTRA chave do log "
+                                f"({kt.key_fingerprint(key)[:16]}…). Se o servidor for o mesmo, alguém está vendo "
+                                "um log diferente; confirme a chave do log com o operador", "warn")
+            return None
+        if not kt.verify_head(key, head["size"], head["root"], head["ts"], head["sig"]):
+            return None
+        if head["size"] > self.head["size"]:
+            await self.sync()                   # it may simply be newer than our last read
+            if not self.usable:
+                return self.broken
+        async with self._lock:
+            mine = self.head
+            evidence = {"who": who, "mine": self._dump_head(mine), "theirs": self._dump_head(head)}
+            text = f"visão dividida: o log que {who} viu não é o mesmo que o servidor mostra a você"
+            if head["size"] == mine["size"]:
+                if head["root"] != mine["root"]:
+                    self._fail(text + " (mesmo tamanho, raízes diferentes)", evidence)
+                    return self.broken
+                return None
+            if head["size"] > mine["size"]:
+                # the server signed a bigger log for them than the latest it hands us
+                self._fail(text + f" (o servidor já assinou {head['size']} entradas, e para você mostra "
+                           f"{mine['size']})", evidence)
+                return self.broken
+            reply = await self.client.request({"t": "kt_consistency", "old": head["size"], "new": mine["size"]})
+            try:
+                path = [b64d(p, 32) for p in reply["path"]]
+            except MALFORMED:
+                path = None
+            if path is None or not kt.verify_consistency(head["size"], mine["size"], head["root"], mine["root"],
+                                                         path):
+                self._fail(text + " (a cabeça dele não é um começo da sua)", evidence)
+                return self.broken
+            return None

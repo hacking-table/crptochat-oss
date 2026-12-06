@@ -850,9 +850,43 @@ log. O desenho completo e as próximas fases estão em
 - **Servidor sem log:** o cliente avisa uma vez e segue como antes (TOFU e
   `/verify`).
 
-O que a fase 2 **não** pega: um servidor que mostra **logs diferentes para
-pessoas diferentes** (visão dividida, o S2 do lab com dois servidores). Isso
-exige comparar cabeças entre pessoas, que é a fase 3.
+**Fase 3: comparar cabeças entre pessoas (visão dividida).**
+
+Um servidor pode mostrar **logs diferentes para pessoas diferentes**: cada um,
+sozinho, é coerente. Para pegar isso:
+
+- **Fofoca:** de vez em quando uma mensagem (direta ou de canal) leva, cifrada
+  de ponta a ponta, a última cabeça que o remetente viu. É na primeira
+  mensagem para cada contato ou canal na sessão e depois uma vez por hora, ou
+  quando o log cresce. Textos longos vão sem ela. Clientes antigos ignoram o
+  campo.
+- Quem recebe compara com a sua: mesmo tamanho e raiz diferente, uma cabeça
+  maior do que o servidor mostra a você, ou uma menor que não é começo da sua
+  são **prova** (as duas estão assinadas pela chave do log). O cliente acusa a
+  visão dividida e guarda as duas cabeças.
+- Cabeça com assinatura inválida é ignorada. Cabeça assinada por **outra**
+  chave do log só gera aviso: qualquer um pode assinar com uma chave própria.
+- **Limite:** a fofoca com a própria vítima de um MITM não ajuda, porque o
+  atacante troca o que passa por ele. Ela vale com os outros contatos.
+
+**Auditor.** Qualquer pessoa pode acompanhar o log de um servidor e publicar
+as cabeças que viu:
+
+```sh
+python -m crptochat.kt audit chat.exemplo.org --pin SHA256... \
+    --heads cabecas.jsonl --every 600
+python -m crptochat.kt audit chat.exemplo.org --compare cabecas-de-outra-rede.jsonl
+```
+
+- Sem `--nick`, entra como anônimo e confere cabeças e consistência.
+- Com `--nick` (uma conta só do auditor, porque ele busca os recados offline
+  como qualquer cliente; senha em `CRPTOCHAT_PASSPHRASE`), lê também todas as
+  entradas e acusa nick com duas chaves.
+- `--heads` acrescenta cada cabeça nova num arquivo JSON Lines, para publicar
+  numa página ou num repositório. `--compare` confere cabeças publicadas por
+  outra pessoa contra o que o servidor mostra aqui.
+- Sai com `0` quando tudo confere, `2` quando o log se mostrou desonesto (com a
+  evidência) e `1` quando não conseguiu conferir.
 
 ### Atualizações
 
@@ -1243,7 +1277,9 @@ potência de 2 (64, 128, 256 … 4096 bytes), então um "ok" e uma frase de umas
 letras têm exatamente o mesmo tamanho no fio, e um parágrafo só se distingue
 de outro pela faixa. Acima de 4 KiB (áudio, textos colados enormes) o
 arredondamento é de 64 bytes, para não dobrar o tráfego pesado (1.15.0+;
-clientes antigos leem os dois formatos). O horário de cada envelope continua
+clientes antigos leem os dois formatos). A primeira mensagem para cada contato
+ou canal numa sessão (e depois uma por hora) leva a cabeça do log de chaves e
+fica numa faixa maior, seja qual for o texto: isso mostra quando, não o quê. O horário de cada envelope continua
 visível: não há atraso aleatório nem tráfego de cobertura, que custariam
 latência e banda sem esconder quem conversa com quem de um servidor que vê
 as conexões.
@@ -1282,7 +1318,8 @@ pinning e a TUI completa em modo headless.
 crptochat/
   crypto.py    primitivas e ratchet
   kt.py        log de transparência de chaves (árvore de Merkle do RFC 9162)
-  ktmonitor.py o lado do cliente: fixa a chave do log, confere cabeças e entradas
+  ktmonitor.py o lado do cliente: fixa a chave do log, confere cabeças, entradas e a fofoca
+  ktaudit.py   auditor do log de chaves (python -m crptochat.kt audit)
   protocol.py  formato de fio (JSON por linha)
   server.py    relay cego + registro de nicks/canais
   stats.py     contadores agregados e socket local do painel

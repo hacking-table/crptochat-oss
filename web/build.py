@@ -28,7 +28,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DIST = os.path.join(HERE, "dist")
 FIXED = (1980, 1, 1, 0, 0, 0)
-SKIP_MODULES = {"server.py", "webgate.py", "admin.py", "dash.py", "stats.py", "selftest.py"}   # server side
+SKIP_MODULES = {"server.py", "webgate.py", "admin.py", "dash.py", "stats.py", "selftest.py",   # server side
+                "ktaudit.py"}                                                                  # command line only
 
 
 def app_zip(path: str) -> None:
