@@ -134,6 +134,13 @@ CREATE TABLE IF NOT EXISTS kt_log (
     nick_lower TEXT NOT NULL,
     entry      BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kt_cosigs (
+    witness BLOB PRIMARY KEY,
+    size    INTEGER NOT NULL,
+    root    BLOB NOT NULL,
+    ts      INTEGER NOT NULL,
+    sig     BLOB NOT NULL
+);
 CREATE INDEX IF NOT EXISTS kt_log_nick ON kt_log (nick_lower, idx);
 """
 
@@ -287,13 +294,15 @@ class Session:
 
 class Server:
     def __init__(self, data_dir: str, name: str = "crptochat", motd: str = "",
-                 reg_token: str | None = None, reg_limit: int | None = None, allow_guests: bool = True):
+                 reg_token: str | None = None, reg_limit: int | None = None, allow_guests: bool = True,
+                 kt_witnesses: list[bytes] | tuple = ()):
         os.makedirs(data_dir, mode=0o700, exist_ok=True)
         self.data_dir = data_dir
         self.name = name
         self.motd = motd
         self.reg_token = reg_token
         self.allow_guests = allow_guests
+        self.kt_witnesses = set(kt_witnesses)     # whose cosignatures of the key log are kept and handed out
         self.db = sqlite3.connect(os.path.join(data_dir, "registry.db"))
         # deleted rows are overwritten with zeros: expired history really goes away
         self.db.execute("PRAGMA secure_delete = ON")
@@ -1579,7 +1588,41 @@ class Server:
         return value
 
     def _op_kt_head(self, sess: Session, msg: dict) -> dict:
-        return {"head": self.kt_head, "key": b64e(self.kt_public)}
+        return {"head": self.kt_head, "key": b64e(self.kt_public), "cosigs": self._kt_cosigs()}
+
+    def _kt_cosigs(self) -> list[dict]:
+        """The latest cosignature of each configured witness."""
+        out = []
+        for witness, size, root, ts, sig in self.db.execute(
+                "SELECT witness, size, root, ts, sig FROM kt_cosigs ORDER BY witness"):
+            if bytes(witness) in self.kt_witnesses:
+                out.append({"witness": b64e(bytes(witness)), "size": size, "root": b64e(bytes(root)),
+                            "ts": ts, "sig": b64e(bytes(sig))})
+        return out
+
+    def _op_kt_cosign(self, sess: Session, msg: dict) -> dict:
+        """A witness vouches for a head of this log. Only the witnesses the operator
+        configured are kept; the signature is checked so nobody can forge one."""
+        try:
+            witness = b64d(msg.get("witness"), 32)
+            root = b64d(msg.get("root"), kt.HASH_LEN)
+            sig = b64d(msg.get("sig"), 64)
+        except ProtocolError:
+            raise Refuse("bad_request", "cossinatura malformada") from None
+        if witness not in self.kt_witnesses:
+            raise Refuse("denied", "esta testemunha não está configurada neste servidor (--kt-witness)")
+        size, ts = self._kt_int(msg, "size"), self._kt_int(msg, "ts")
+        if size > self.kt_head["size"] or root != self.kt.root(size):
+            raise Refuse("bad_request", "essa cabeça não é deste log")
+        if not kt.verify_cosign(witness, self.kt_public, size, root, ts, sig):
+            raise Refuse("bad_request", "assinatura da testemunha inválida")
+        row = self.db.execute("SELECT size, ts FROM kt_cosigs WHERE witness=?", (witness,)).fetchone()
+        if row and (size < row[0] or ts <= row[1]):
+            raise Refuse("bad_request", "já existe uma cossinatura mais nova desta testemunha")
+        self.db.execute("INSERT OR REPLACE INTO kt_cosigs (witness, size, root, ts, sig) VALUES (?,?,?,?,?)",
+                        (witness, size, root, ts, sig))
+        self.db.commit()
+        return {}
 
     def _op_kt_proof(self, sess: Session, msg: dict) -> dict:
         nick = msg.get("nick")
@@ -2125,7 +2168,7 @@ BANNER = "\033[38;5;199m▓▒░\033[0m \033[1;38;5;51mCRPTOCHAT\033[0m \033[38
 
 async def _amain(args) -> None:
     server = Server(args.data, name=args.name, motd=args.motd, reg_token=args.reg_token,
-                    reg_limit=args.reg_limit, allow_guests=not args.no_guests)
+                    reg_limit=args.reg_limit, allow_guests=not args.no_guests, kt_witnesses=args.kt_witness)
     ssl_ctx = None
     print(BANNER)
     if not args.no_tls:
@@ -2136,6 +2179,8 @@ async def _amain(args) -> None:
         print("  \033[38;5;214mTLS desativado\033[0m: o conteúdo continua E2EE, mas metadados trafegam em claro")
     print(f"  log de chaves: {server.kt_head['size']} registro(s) · chave do log (SHA-256):\n"
           f"  \033[38;5;51m{kt.key_fingerprint(server.kt_public)}\033[0m")
+    if server.kt_witnesses:
+        print(f"  testemunhas do log: {len(server.kt_witnesses)} configurada(s)")
     gate = None
     gate_exc = None
     if args.ws_port is not None:
@@ -2211,6 +2256,13 @@ async def _amain(args) -> None:
     await server.stop()
 
 
+def _witness_key(value: str) -> bytes:
+    try:
+        return b64d(value.strip(), 32)
+    except ProtocolError:
+        raise argparse.ArgumentTypeError("chave de testemunha inválida (base64 de 32 bytes)") from None
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(
         prog="crptochat-server", description="Servidor relay do crptochat (cego: só encaminha blobs cifrados)",
@@ -2233,6 +2285,9 @@ administração com o servidor no ar (mesmo --data):
                     help="exige este token para registrar novos nicks (ou env CRPTOCHAT_REG_TOKEN)")
     ap.add_argument("--no-stats", action="store_true", help="não cria o socket local do painel (crptochat-dash)")
     ap.add_argument("--no-guests", action="store_true", help="recusa acesso anônimo (só nicks registrados)")
+    ap.add_argument("--kt-witness", action="append", default=[], type=_witness_key, metavar="CHAVE",
+                    help="chave pública (base64) de uma testemunha do log de chaves; pode repetir "
+                         "(python -m crptochat.kt witness key mostra a de uma testemunha)")
     ap.add_argument("--reg-limit", type=int, default=None,
                     help="nicks novos por IP por hora (0 = sem limite); sem a opção vale o configurado no "
                          "console (ratelimit set reg_per_hour N), padrão 5")

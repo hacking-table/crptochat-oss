@@ -214,7 +214,7 @@ def test_the_log_key_is_pinned(home):
             assert alice.kt.broken == "a chave do log mudou"
             assert alerts(alice)
             # after confirming with the operator, the user may start over
-            alice.kt.reset()
+            await alice.kt.reset()
             await synced(alice)
             assert alice.kt.key == h.server.kt_public
     run(main())
@@ -241,7 +241,7 @@ def test_entries_that_do_not_hash_to_the_head_are_caught(home):
             # the head is right, the entries handed out are not
             h.server.db.execute("UPDATE kt_log SET entry=? WHERE nick_lower='bob'",
                                 (kt.entry("bob", crypto.ed_pub(crypto.ed_generate()), 0),))
-            alice.kt.reset()
+            await alice.kt.reset()
             await alice.kt.sync()
             assert "não batem" in alice.kt.broken
     run(main())
@@ -342,7 +342,7 @@ def test_malformed_entries_put_the_log_out_of_use(home):
                 reply["entries"] = ["!!" for _ in reply["entries"]]
                 return reply
             h.server._op_kt_entries = bad
-            alice.kt.reset()
+            await alice.kt.reset()
             await alice.kt.sync()
             assert alice.kt.broken == "entrada malformada no log"
     run(main())

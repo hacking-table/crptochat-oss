@@ -888,6 +888,37 @@ python -m crptochat.kt audit chat.exemplo.org --compare cabecas-de-outra-rede.js
 - Sai com `0` quando tudo confere, `2` quando o log se mostrou desonesto (com a
   evidência) e `1` quando não conseguiu conferir.
 
+**Fase 5: testemunhas.** A fofoca e o auditor pegam a visão dividida depois
+que alguém compara. Uma **testemunha** fecha a janela: é um auditor que, depois
+das mesmas conferências, **cossina** a cabeça (chave do log, tamanho e raiz)
+com uma chave própria. Ela nunca cossina uma cabeça que não seja continuação
+das que já viu.
+
+```sh
+# quem roda a testemunha (outra pessoa, outra rede)
+python -m crptochat.kt witness key                       # cria e mostra a chave pública
+python -m crptochat.kt witness run chat.exemplo.org --pin SHA256... --every 300
+
+# o operador aceita as cossinaturas dessa testemunha
+crptochat-server --kt-witness CHAVE_PUBLICA_DA_TESTEMUNHA ...
+
+# no cliente, quem quiser exigir a testemunha
+/log testemunha add CHAVE_PUBLICA_DA_TESTEMUNHA
+/log quorum 2            # com mais de uma: quantas precisam ter cossinado
+```
+
+- O servidor só guarda cossinaturas das testemunhas que o operador
+  configurou, confere a assinatura e a raiz, e as entrega junto com a cabeça.
+  Ele não consegue forjar uma.
+- O cliente que confia numa testemunha confere que a cabeça que recebeu é
+  continuação da que ela cossinou. Se não for, é visão dividida, com a
+  cossinatura e a cabeça como prova, **sem esperar mensagem de ninguém**.
+- Se faltam cossinaturas recentes (menos de um dia) para o quórum, o cliente
+  avisa e o `/log` mostra quais testemunhas cossinaram. Esconder as
+  cossinaturas não ajuda o servidor: o cliente avisa do mesmo jeito.
+- As testemunhas escolhidas ficam no `key_log.json` e sobrevivem ao
+  `/log reset`.
+
 ### Atualizações
 
 O binário procura versão nova sozinho ao conectar e, depois, a cada 6 horas
@@ -1319,7 +1350,7 @@ crptochat/
   crypto.py    primitivas e ratchet
   kt.py        log de transparência de chaves (árvore de Merkle do RFC 9162)
   ktmonitor.py o lado do cliente: fixa a chave do log, confere cabeças, entradas e a fofoca
-  ktaudit.py   auditor do log de chaves (python -m crptochat.kt audit)
+  ktaudit.py   auditor e testemunha do log de chaves (python -m crptochat.kt audit | witness)
   protocol.py  formato de fio (JSON por linha)
   server.py    relay cego + registro de nicks/canais
   stats.py     contadores agregados e socket local do painel

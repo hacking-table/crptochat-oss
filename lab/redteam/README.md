@@ -27,6 +27,7 @@ python3 lab/redteam/attacks.py s2 s5    # só alguns
 | S8 | Reescrever uma entrada já publicada do log e continuar assinando | O cliente que já tinha uma cabeça recusa a nova (sem prova de consistência), para de usar o log e guarda as duas cabeças como evidência. |
 | S9 | Visão dividida: mostrar a alice um log próprio (assinado pela chave do log) com a chave falsa de bob, e o verdadeiro para os outros | Sozinha, alice não percebe. Na primeira mensagem de carol, que leva cifrada a cabeça que ela viu, alice compara e acusa a visão dividida, com as duas cabeças assinadas como prova. |
 | S10 | Entregar a chave sem a prova do log (sessão anônima) | A chave fica "não confirmada" e o cliente avisa. |
+| S11 | A visão dividida do S9 contra quem confia numa testemunha | Alice recusa na hora: a cabeça dela não é continuação da que a testemunha cossinou. Não precisa de mensagem de terceiro. |
 
 O S2 continua funcionando porque usa **dois servidores**, um para cada lado, e
 o atacante repassa as mensagens: a cabeça que viaja dentro delas passa por ele,

@@ -19,6 +19,16 @@ own and with a record anyone can read:
   Two heads signed by the same log key that are not one the continuation of
   the other are proof of a split view.
 
+A witness (``python -m crptochat.kt witness run``) is an auditor that also
+cosigns: after the same checks, it signs (log key, size, root) with a key of
+its own and hands the cosignature to the server, which keeps it (only for the
+witnesses its operator configured with --kt-witness) and serves it with every
+head. A witness never cosigns a head that does not extend the ones it saw, so a
+client that trusts it cannot be shown a log the witness did not see.
+
+    python -m crptochat.kt witness key [--key ARQUIVO]     creates / shows the witness key
+    python -m crptochat.kt witness run HOST[:PORTA] [--key ARQUIVO] [--every N] ...
+
 Exit status: 0 when everything checked out, 2 when the log proved bad (the
 evidence is printed and kept in key_log.json), 1 when it could not check.
 """
@@ -35,7 +45,7 @@ import tempfile
 import time
 
 from . import crypto, kt
-from .protocol import DEFAULT_PORT, b64e, valid_nick
+from .protocol import DEFAULT_PORT, ProtocolError, b64d, b64e, valid_nick
 
 
 def parse_server(value: str) -> tuple[str, int]:
@@ -69,6 +79,7 @@ class Auditor:
         self.alerts: list[str] = []
         self.fatal: str | None = None
         self.last_written: tuple[int, bytes] | None = None
+        self.store_kind = "audit"
 
     def say(self, text: str) -> None:
         print(text, flush=True)
@@ -128,7 +139,7 @@ class Auditor:
         from .client import ChatClient
         from .store import Store
         identity, guest = self.identity()
-        store = Store(f"audit:{self.host}:{self.port}")
+        store = Store(f"{self.store_kind}:{self.host}:{self.port}")
         client = ChatClient(self.host, self.port, identity, store, self.on_event, tls=not self.args.no_tls,
                             pin=self.args.pin, guest=guest,
                             download_dir=os.path.join(tempfile.gettempdir(), "crptochat-audit-unused"))
@@ -164,30 +175,101 @@ class Auditor:
             task.cancel()
 
 
+def witness_path(path: str | None) -> str:
+    from .store import config_dir
+    return path or os.path.join(config_dir(), "witness.key")
+
+
+def load_witness_key(path: str, create: bool = False):
+    """The witness's Ed25519 key, in a private file (created on first use)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return crypto.ed_from_seed(b64d(json.load(fh)["seed"], 32))
+    except FileNotFoundError:
+        if not create:
+            raise
+    key = crypto.ed_generate()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"seed": b64e(crypto.ed_seed(key))}, fh)
+    return key
+
+
+class Witness(Auditor):
+    """An auditor that cosigns every head it checked."""
+
+    def __init__(self, args, key):
+        super().__init__(args)
+        self.key = key
+        self.public = crypto.ed_pub(key)
+        self.store_kind = "witness"
+        self.last_cosigned: int | None = None
+
+    async def round(self, client) -> None:
+        await super().round(client)
+        log = client.kt
+        if log.broken or log.head is None:
+            return                       # never vouch for a log that proved bad
+        head = log.head
+        ts = int(time.time() * 1000)
+        sig = kt.cosign(self.key, log.key, head["size"], head["root"], ts)
+        await client.request({"t": "kt_cosign", "witness": b64e(self.public), "size": head["size"],
+                              "root": b64e(head["root"]), "ts": ts, "sig": b64e(sig)})
+        self.last_cosigned = head["size"]
+        self.say(f"    cossinado: {head['size']} registro(s)")
+
+
+def connection(parser) -> None:
+    """The options of everything that follows a server's log."""
+    parser.add_argument("server", help=f"host[:porta] do servidor (porta padrão {DEFAULT_PORT})")
+    parser.add_argument("--every", type=int, default=0, metavar="SEGUNDOS",
+                        help="repete a cada N segundos (padrão: uma rodada só)")
+    parser.add_argument("--nick", help="conta registrada, só para isto, para ler todas as entradas "
+                                       "(senha em CRPTOCHAT_PASSPHRASE ou perguntada)")
+    parser.add_argument("--key-dir", help="pasta da chave da conta (padrão: a do crptochat)")
+    parser.add_argument("--pin", help="fingerprint do certificado TLS do servidor")
+    parser.add_argument("--no-tls", action="store_true", help="sem TLS (só para teste local)")
+    parser.add_argument("--timeout", type=float, default=30, metavar="SEGUNDOS",
+                        help="quanto esperar pela conexão (padrão: 30)")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m crptochat.kt",
                                  description="Ferramentas do log de chaves (transparência).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("audit", help="acompanha e confere o log de chaves de um servidor")
-    a.add_argument("server", help=f"host[:porta] do servidor (porta padrão {DEFAULT_PORT})")
+    connection(a)
     a.add_argument("--heads", help="arquivo JSON Lines onde cada cabeça nova é acrescentada (para publicar)")
     a.add_argument("--compare", action="append", default=[], metavar="ARQUIVO",
                    help="cabeças publicadas por outra pessoa ou auditor (JSON Lines); pode repetir")
-    a.add_argument("--every", type=int, default=0, metavar="SEGUNDOS",
-                   help="repete a cada N segundos (padrão: uma rodada só)")
-    a.add_argument("--nick", help="conta registrada, só do auditor, para ler todas as entradas "
-                                  "(senha em CRPTOCHAT_PASSPHRASE ou perguntada)")
-    a.add_argument("--key-dir", help="pasta da chave da conta (padrão: a do crptochat)")
-    a.add_argument("--pin", help="fingerprint do certificado TLS do servidor")
-    a.add_argument("--no-tls", action="store_true", help="sem TLS (só para teste local)")
-    a.add_argument("--timeout", type=float, default=30, metavar="SEGUNDOS",
-                   help="quanto esperar pela conexão (padrão: 30)")
+    w = sub.add_parser("witness", help="testemunha: confere e cossina as cabeças do log")
+    wsub = w.add_subparsers(dest="wcmd", required=True)
+    wk = wsub.add_parser("key", help="cria (na primeira vez) e mostra a chave pública da testemunha")
+    wk.add_argument("--key", help="arquivo da chave (padrão: witness.key na pasta de configuração)")
+    wr = wsub.add_parser("run", help="acompanha um servidor e cossina cada cabeça conferida")
+    connection(wr)
+    wr.add_argument("--key", help="arquivo da chave (padrão: witness.key na pasta de configuração)")
     args = ap.parse_args(argv)
+    if args.cmd == "witness" and args.wcmd == "key":
+        path = witness_path(args.key)
+        public = crypto.ed_pub(load_witness_key(path, create=True))
+        print(f"chave pública da testemunha (para o --kt-witness do servidor e o /log testemunha add):\n"
+              f"{b64e(public)}\nfingerprint (SHA-256): {kt.key_fingerprint(public)}\narquivo: {path}")
+        return 0
+    if args.cmd == "witness":
+        args.heads, args.compare = None, []
     if args.every < 0:
         ap.error("--every precisa ser 0 ou mais")
     for path in args.compare:
         if not os.path.isfile(path):
             ap.error(f"arquivo não encontrado: {path}")
+    if args.cmd == "witness":
+        try:
+            key = load_witness_key(witness_path(args.key))
+        except (FileNotFoundError, KeyError, ValueError, ProtocolError):
+            ap.error("chave da testemunha não encontrada ou inválida: crie com 'witness key'")
+        return asyncio.run(Witness(args, key).run())
     return asyncio.run(Auditor(args).run())
 
 
