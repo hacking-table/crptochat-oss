@@ -53,7 +53,9 @@ def test_the_client_pins_the_log_and_confirms_contacts(home):
             await until(lambda: peer.kt == ktmonitor.OK)
             assert peer.trusted and alice.kt.entry_index("bob") == 1
             assert alice.kt.key == h.server.kt_public
-            assert alice.kt.index["alice"] == (0, alice.identity.ik)
+            assert alice.kt._first("alice") == (0, alice.identity.ik)
+            # the log names nicks only by their VRF index
+            assert "alice" not in alice.kt.index and kt.entry_key(alice.kt.names["alice"]) in alice.kt.index
             assert not alerts(alice) and not alerts(bob)
             # what was checked survives the session, per server
             with open(os.path.join(config_dir(), "key_log.json")) as fh:   # noqa: ASYNC230 - a test
@@ -144,10 +146,13 @@ def test_a_second_key_for_a_nick_is_evidence(home):
             h.server.db.commit()
             await synced(alice)                  # still a consistent log: the lie is in it, signed
             said = alerts(alice)
-            assert any("duas chaves para bob" in a for a in said)
+            # alice has not looked bob up: the log does not tell her whose nick it is
+            assert any("duas chaves para um nick (VRF" in a for a in said)
             assert any("OUTRA chave para o seu nick" in a for a in said)
             assert len(alice.kt.evidence) == 2
-            assert alice.kt.status("bob", h.server.sessions["bob"].ik) == ktmonitor.OK   # the first one counts
+            assert alice.kt.status("bob", h.server.sessions["bob"].ik) == ktmonitor.LOOKUP
+            peer = await alice.resolve("bob")                                  # the whois brings the VRF proof
+            assert peer.kt == ktmonitor.OK and alice.kt.entry_index("bob") == 1   # the first one counts
     run(main())
 
 
@@ -209,6 +214,7 @@ def test_the_log_key_is_pinned(home):
             await synced(alice)
             h.server._kt_key = crypto.ed_generate()          # a new log, signed by another key
             h.server.kt_public = crypto.ed_pub(h.server._kt_key)
+            h.server.kt_vrf_announce["sig"] = b64e(kt.sign_vrf_key(h.server._kt_key, h.server.kt_vrf_public))
             h.server._kt_sign()
             await alice.kt.sync()
             assert alice.kt.broken == "a chave do log mudou"

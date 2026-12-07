@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-from . import kt
+from . import kt, vrf
 from .protocol import ProtocolError, b64d, b64e
 
 # What a binding looks like to the client, as seen from the log.
@@ -34,6 +34,7 @@ OK = "ok"                 # the log has this key as the (first) key of the nick
 CONFLICT = "conflict"     # the log has another key for the nick
 MISSING = "missing"       # the log does not have the nick at all
 UNCHECKED = "unchecked"   # not known yet (anonymous session without proof, log not read)
+LOOKUP = "lookup"         # the log names nicks by VRF and this one's index is not known here yet
 OFF = "off"               # this server has no log, or the log already proved bad
 
 # what bad data from the server, a peer or a damaged file raises (b64d raises ProtocolError)
@@ -73,11 +74,14 @@ class KeyLog:
             self.evidence = list(s.get("evidence", []))[-MAX_EVIDENCE:]
             self.witnesses = [b64d(w, 32) for w in s.get("witnesses", [])][:MAX_WITNESSES]
             self.quorum = max(1, int(s.get("quorum", 1)))
+            self.vrf_key = b64d(s["vrf_key"], 32) if s.get("vrf_key") else None
+            self.names = {str(n): b64d(i, kt.INDEX_LEN) for n, i in dict(s.get("names", {})).items()}
         except MALFORMED:
             # a damaged local file: start over (the server is checked again from scratch)
             self.key, self.head, self.pos, self.frontier, self.index = None, None, 0, [], {}
             self.broken, self.evidence = None, []
             self.witnesses, self.quorum = [], 1
+            self.vrf_key, self.names = None, {}
         self.witnessed: list[dict] = []     # valid, fresh cosignatures of the configured witnesses
         self._told_unwitnessed = False
 
@@ -91,6 +95,8 @@ class KeyLog:
             "broken": self.broken,
             "evidence": self.evidence[-MAX_EVIDENCE:],
             "witnesses": [b64e(w) for w in self.witnesses],
+            "vrf_key": b64e(self.vrf_key) if self.vrf_key else None,
+            "names": {n: b64e(i) for n, i in self.names.items()},
             "quorum": self.quorum,
         })
 
@@ -173,9 +179,12 @@ class KeyLog:
                 return
             if self.head is not None and not await self._consistent(self.head, head):
                 return
+            if not self._pin_vrf(reply.get("vrf")):
+                return
             self.head = head
             self.available = True
             if not self.client.guest:
+                await self._learn_own_name()
                 await self._scan()
             if not self.broken:
                 await self._check_cosigs(reply.get("cosigs"))
@@ -215,20 +224,24 @@ class KeyLog:
             for item in entries[:size - self.pos]:
                 try:
                     data = b64d(item)
-                    nick, ik, _day = kt.parse_entry(data)
+                    name, ik, _day = kt.parse_entry(data)
                 except MALFORMED:
                     self._fail("entrada malformada no log", {"index": self.pos})
                     return
                 self.frontier = kt.compact_append(self.frontier, self.pos, kt.leaf_hash(data))
-                self._seen(nick, ik, self.pos)
+                self._seen(kt.entry_key(name), ik, self.pos)
                 self.pos += 1
         if kt.compact_root(self.frontier) != self.head["root"]:
             self._fail("as entradas entregues não batem com a cabeça assinada do log",
                        {"head": self._dump_head(self.head), "pos": self.pos})
             return
+        for nick in list(self.names):
+            self._cross_check(nick)          # a kt2 entry may have just joined a kt1 one
         if not self.client.guest:
-            mine = self.index.get(self.client.key)
-            if mine is None and "absent" not in self._said:
+            mine = self._first(self.client.key)
+            if mine is None and self.vrf_key is not None and self.client.key not in self.names:
+                pass         # cannot tell yet: the server did not give the VRF proof of our nick (already said)
+            elif mine is None and "absent" not in self._said:
                 self._said.add("absent")
                 self._alert("o seu nick não está no log de chaves deste servidor",
                             {"nick": self.client.key, "size": size})
@@ -238,20 +251,118 @@ class KeyLog:
                 self._alert("o log tem OUTRA chave como a primeira do seu nick: alguém pode estar se passando "
                             "por você", {"nick": self.client.key, "index": mine[0], "ik": b64e(mine[1])})
 
-    def _seen(self, nick: str, ik: bytes, index: int) -> None:
-        first = self.index.get(nick)
+    def _seen(self, key: str, ik: bytes, index: int) -> None:
+        first = self.index.get(key)
         if first is None:
-            self.index[nick] = (index, ik)
+            self.index[key] = (index, ik)
             return
         if first[1] == ik:
             return
-        evidence = {"nick": nick, "first": [first[0], b64e(first[1])], "second": [index, b64e(ik)]}
+        nick = self._name_of(key)
+        evidence = {"nick": nick, "entry": key, "first": [first[0], b64e(first[1])], "second": [index, b64e(ik)]}
         if nick == self.client.key:
             self._alert(f"o servidor publicou OUTRA chave para o seu nick (entrada {index}): alguém pode estar "
                         "se passando por você para quem não conferiu", evidence)
         else:
             self._alert(f"o log tem duas chaves para {nick} (entradas {first[0]} e {index}): o servidor está "
                         f"apresentando uma chave falsa de {nick} para alguém", evidence)
+
+    # ------------------------------------------------------ VRF names
+
+    def _pin_vrf(self, announce) -> bool:
+        """The VRF key comes signed by the log key and is pinned with it."""
+        if announce is None:
+            return True                   # a server from before phase 5b: kt1 entries only
+        try:
+            key, sig = b64d(announce["key"], 32), b64d(announce["sig"], 64)
+        except MALFORMED:
+            self._fail("o servidor mandou a chave do VRF malformada", {"vrf": str(announce)[:200]})
+            return False
+        if not kt.verify_vrf_key(self.key, key, sig):
+            self._fail("a chave do VRF não está assinada pela chave do log", {"vrf": announce})
+            return False
+        if self.vrf_key is None:
+            self.vrf_key = key
+        elif key != self.vrf_key:
+            self._fail("a chave do VRF do log mudou", {"pinned": b64e(self.vrf_key), "presented": b64e(key)})
+            return False
+        return True
+
+    def learn_name(self, nick: str, proof) -> bool:
+        """Check a VRF proof for ``nick`` and remember its index. False if there is
+        no VRF key or the proof is not valid for this nick."""
+        if self.vrf_key is None or not isinstance(proof, str):
+            return False
+        nick = nick.lower()
+        try:
+            output = vrf.verify(self.vrf_key, kt.vrf_alpha(nick), b64d(proof, vrf.PROOF_LEN))
+        except MALFORMED:
+            return False
+        if output is None:
+            return False
+        if self.names.get(nick) != kt.vrf_index(output):
+            self.names[nick] = kt.vrf_index(output)
+            self._cross_check(nick)
+            self._save()
+        return True
+
+    def learn_from(self, nick: str, proof) -> None:
+        """The proof that comes with whois carries the VRF proof of the nick."""
+        if isinstance(proof, dict) and "vrf" in proof:
+            self.learn_name(nick, proof["vrf"])
+
+    async def _learn_own_name(self) -> None:
+        nick = self.client.key
+        if self.vrf_key is None or nick in self.names:
+            return
+        try:
+            reply = await self.client.request({"t": "kt_proof", "nick": nick})
+        except Exception:      # noqa: BLE001 - reported below, the read goes on
+            reply = {}
+        proof = reply.get("kt") if isinstance(reply, dict) else None
+        if not self.learn_name(nick, proof.get("vrf") if isinstance(proof, dict) else None) \
+                and "own_vrf" not in self._said:
+            self._said.add("own_vrf")
+            self._alert("o servidor não deu uma prova VRF válida do seu nick: não dá para conferir se ele "
+                        "publicou outra chave para você", {"nick": nick, "reply": str(reply)[:300]})
+
+    def _keys(self, nick: str) -> list[str]:
+        nick = nick.lower()
+        keys = [nick]
+        if nick in self.names:
+            keys.append(kt.entry_key(self.names[nick]))
+        return keys
+
+    def _first(self, nick: str) -> tuple[int, bytes] | None:
+        """The first entry of a nick, in either format."""
+        found = [self.index[k] for k in self._keys(nick) if k in self.index]
+        return min(found) if found else None
+
+    def _name_of(self, key: str) -> str:
+        if not key.startswith("vrf:"):
+            return key
+        for nick, index in self.names.items():
+            if kt.entry_key(index) == key:
+                return nick
+        return f"um nick (VRF {key[4:20]}…)"
+
+    def _cross_check(self, nick: str) -> None:
+        """A nick with a kt1 entry and a kt2 entry with another key: a second entry."""
+        nick = nick.lower()
+        if nick not in self.names or f"cross:{nick}" in self._said:
+            return
+        old, new = self.index.get(nick), self.index.get(kt.entry_key(self.names[nick]))
+        if old is None or new is None or old[1] == new[1]:
+            return
+        self._said.add(f"cross:{nick}")
+        first, second = sorted([old, new])
+        evidence = {"nick": nick, "first": [first[0], b64e(first[1])], "second": [second[0], b64e(second[1])]}
+        if nick == self.client.key:
+            self._alert(f"o servidor publicou OUTRA chave para o seu nick (entrada {second[0]}, indexada por "
+                        "VRF): alguém pode estar se passando por você para quem não conferiu", evidence)
+        else:
+            self._alert(f"o log tem duas chaves para {nick} (entradas {first[0]} e {second[0]}): o servidor "
+                        f"está apresentando uma chave falsa de {nick} para alguém", evidence)
 
     # ---------------------------------------------------------- checks
 
@@ -261,13 +372,14 @@ class KeyLog:
             return OFF
         if not self.complete or self.client.guest:
             return UNCHECKED
-        first = self.index.get(nick.lower())
+        first = self._first(nick)
         if first is None:
-            return MISSING
+            # the entry may be under a VRF index this client has not learned yet
+            return LOOKUP if self.vrf_key is not None and nick.lower() not in self.names else MISSING
         return OK if first[1] == ik else CONFLICT
 
     def entry_index(self, nick: str) -> int | None:
-        first = self.index.get(nick.lower())
+        first = self._first(nick)
         return first[0] if first else None
 
     def check_proof(self, nick: str, ik: bytes, proof) -> str:
@@ -279,12 +391,19 @@ class KeyLog:
             return MISSING
         try:
             data = b64d(proof["entry"])
-            entry_nick, entry_ik, _day = kt.parse_entry(data)
+            entry_name, entry_ik, _day = kt.parse_entry(data)
             index, size = proof["i"], proof["size"]
             path = [b64d(p, 32) for p in proof["path"]]
         except MALFORMED:
             return MISSING
-        if entry_nick != nick.lower() or size != self.head["size"] or not isinstance(index, int):
+        if isinstance(entry_name, bytes):
+            # a kt2 entry: the VRF proof says whether that index is this nick's
+            self.learn_from(nick, proof)
+            if self.names.get(nick.lower()) != entry_name:
+                return MISSING
+        elif entry_name != nick.lower():
+            return UNCHECKED
+        if size != self.head["size"] or not isinstance(index, int):
             return UNCHECKED
         if not kt.verify_inclusion(kt.leaf_hash(data), index, size, path, self.head["root"]):
             return MISSING

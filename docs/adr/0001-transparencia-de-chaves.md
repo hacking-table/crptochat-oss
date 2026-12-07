@@ -164,7 +164,7 @@ para Alice. A defesa é comparar cabeças entre pessoas, nesta ordem:
     mais uma opção do operador para servidores fechados.
   - Mitigação futura: indexar por VRF, como no CONIKS e no AKD do WhatsApp.
     Fica para depois, porque exige uma VRF que a `cryptography` não oferece, e
-    o projeto não implementa primitiva própria.
+    o projeto não implementa primitiva própria. (Revisto na fase 5b, abaixo.)
 - **Disponibilidade.** Se o servidor não responder às operações `kt_*`, o
   cliente cai no comportamento de hoje (TOFU), com o aviso.
 - **Novo segredo no servidor.** A chave do log vai no diretório de dados, com
@@ -208,8 +208,35 @@ Cada fase é um PR próprio, com testes que falham sem a mudança.
      conferências. Cenário S11 no lab.
    - **5b, índice por VRF.** A entrada passa a ser indexada por
      `VRF(chave do log, nick)` (ECVRF do RFC 9381), para o `kt_entries` não
-     entregar a lista de nicks. Muda o formato do log e exige uma migração
-     própria; fica para depois da 5a.
+     entregar a lista de nicks. Desenho implementado:
+     - **Formato novo `kt2`:** `"kt2" | índice (32 bytes) | chave | dia`, com
+       o índice igual aos primeiros 32 bytes da saída do VRF sobre
+       `"crptochat nick v1\0" | nick`. As entradas `kt1` já publicadas ficam
+       como estão (o log é só de acréscimo); toda entrada nova é `kt2`. Para
+       um nick, vale a primeira entrada nos dois formatos, e uma `kt2` com
+       outra chave depois de uma `kt1` é segunda entrada.
+     - **Chave do VRF própria**, separada da chave do log (que é Ed25519 de
+       assinatura, de outra biblioteca). A pública vai na `kt_head`, assinada
+       pela chave do log com a tag `"crptochat kt vrf key v1\0"`, e o cliente
+       a fixa junto com a do log.
+     - **Prova VRF** no campo `vrf` de toda prova de inclusão (`whois`,
+       `prekey_bundle`, `kt_proof`), também para entradas `kt1`, para o dono
+       vigiar o espaço `kt2` do próprio nick. O cliente só associa um índice a
+       um nick com prova válida; sem ela, o estado fica "não confirmada".
+     - **Primitiva própria.** A decisão anterior era não implementar
+       primitiva. Ela foi revista: não há ECVRF na `cryptography`, e a VRF é a
+       única forma de esconder a lista sem perder a verificação. O
+       `crptochat/vrf.py` segue o RFC 9381 ao pé da letra (suite 0x03,
+       try-and-increment), passa nos vetores do apêndice B.3, recusa chave
+       de ordem pequena e `s >= q`. Como não é de tempo constante, o servidor
+       calcula a prova de cada nick uma vez e guarda (`kt_vrf`). Se a chave
+       do VRF vazar, perde-se só o sigilo da lista de nicks.
+     - **Compatibilidade:** clientes das fases 2 a 5a não conhecem `kt2` e
+       marcariam o log como malformado. Essas fases ainda não saíram em
+       versão, então a 5b deve sair na mesma versão que elas.
+     - **O que continua:** dá para testar um nick por vez com `whois` ou
+       `kt_proof`, sujeito ao limite de taxa. O VRF tira a lista inteira, não
+       a consulta. Cenário S12 no lab.
 
 ## Referências
 
