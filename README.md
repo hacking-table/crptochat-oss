@@ -823,7 +823,7 @@ log. O desenho completo e as próximas fases estão em
 - **`whois` e `prekey_bundle`** já trazem a prova de inclusão (campo `kt`).
 - **Anônimos** não entram no log, porque o nick deles já é derivado da chave.
 
-**Fase 2: o cliente confere o log.**
+**Fase 2: o cliente confere o log** (fases 2 a 5b desde a 1.22.0).
 
 - **Chave do log fixada** no primeiro contato, como o certificado. Se ela
   mudar, o cliente alerta e para de confiar no log.
