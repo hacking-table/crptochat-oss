@@ -478,7 +478,11 @@ def _split_view(srv: Server, victims: set[str], nick: str, fake: bytes) -> None:
 
     def forked():
         rows = [bytes(r[0]) for r in srv.db.execute("SELECT entry FROM kt_log ORDER BY idx")]
-        rows = [kt.entry(nick, fake, 0) if kt.parse_entry(e)[0] == nick else e for e in rows]
+        real_entry = bytes(srv.db.execute("SELECT entry FROM kt_log WHERE nick_lower=? ORDER BY idx",
+                                          (nick.lower(),)).fetchone()[0])
+        name = kt.parse_entry(real_entry)[0]      # o nick (kt1) ou o índice VRF dele (kt2), mantido
+        forged = kt.entry_v2(name, fake, 0) if isinstance(name, bytes) else kt.entry(name, fake, 0)
+        rows = [forged if e == real_entry else e for e in rows]
         tree = kt.Tree()
         for e in rows:
             tree.append(kt.leaf_hash(e))
@@ -492,7 +496,7 @@ def _split_view(srv: Server, victims: set[str], nick: str, fake: bytes) -> None:
             return real_head(sess, msg)
         _, tree = forked()
         size, root, ts = len(tree), tree.root(), int(time.time() * 1000)
-        return {"key": b64e(srv.kt_public), "cosigs": srv._kt_cosigs(),
+        return {"key": b64e(srv.kt_public), "cosigs": srv._kt_cosigs(), "vrf": srv.kt_vrf_announce,
                 "head": {"size": size, "root": b64e(root), "ts": ts,
                          "sig": b64e(kt.sign_head(srv._kt_key, size, root, ts))}}
 
@@ -550,7 +554,9 @@ async def s9_split_view():
 
         alice = await lab.client(port, "alice")
         await alice.kt.sync()
-        before = alice.kt.usable and alice.kt.index.get("bob", (0, b""))[1] == fake
+        alice.kt.learn_from("bob", (await alice.request({"t": "kt_proof", "nick": "bob"}))["kt"])
+        first = alice.kt._first("bob")
+        before = alice.kt.usable and first is not None and first[1] == fake
         note("S9", "mostrar a alice um log próprio, assinado pela chave do log, com a chave falsa de bob",
              "sozinha, alice não percebe (o log dela é coerente)",
              f"log de alice coerente e com a chave falsa de bob: {before}")
@@ -564,10 +570,44 @@ async def s9_split_view():
         await lab.close()
 
 
+async def s12_enumerate_nicks():
+    """Uma conta registrada lê o log inteiro (é para isso que ele existe) e tenta
+    tirar dele a lista de usuários do servidor."""
+    print("\nS12 · enumerar os nicks pelo log de chaves")
+    lab = Lab("s12")
+    try:
+        _srv, port = await lab.server("s12")
+        nicks = ["alice", "bob", "carol", "dave"]
+        for nick in nicks:
+            await lab.client(port, nick)
+        mallory = await lab.client(port, "mallory")
+        reply = await mallory.request({"t": "kt_entries", "start": 0})
+        raw = [b64d(e) for e in reply["entries"]]
+        named = sum(any(n.encode() in e.lower() for n in nicks) for e in raw)
+        note("S12", "ler todas as entradas do log e procurar nicks nelas",
+             "nenhum nick aparece: cada entrada traz só o índice VRF do nick e a chave",
+             f"{len(raw)} entradas, {named} com nick legível")
+        # sem a chave secreta do VRF, o índice de um palpite não sai do log: só pedindo ao servidor
+        guesses = ["alice", "zoe", "root", "admin"]
+        found = []
+        for guess in guesses:
+            try:
+                await mallory.request({"t": "kt_proof", "nick": guess})
+                found.append(guess)
+            except ChatError:
+                pass
+        note("S12", f"testar palpites ({', '.join(guesses)}) com kt_proof",
+             "cada palpite é uma consulta ao servidor, sujeita ao limite de taxa, como o whois",
+             f"confirmados: {found} (o mesmo que o whois já diria, um por consulta)")
+    finally:
+        await lab.close()
+
+
 SCENARIOS = {"s1": s1_passive_relay, "s2": s2_first_contact_mitm, "s3": s3_key_swap_after_contact,
              "s4": s4_tls_mitm, "s5": s5_tamper_and_replay, "s6": s6_pq_downgrade, "s7": s7_channel_replay,
              "s2b": s2b_first_contact_mitm_with_log, "s8": s8_rewritten_log, "s9": s9_split_view,
-             "s10": s10_key_without_proof, "s11": s11_split_view_with_witness}
+             "s10": s10_key_without_proof, "s11": s11_split_view_with_witness,
+             "s12": s12_enumerate_nicks}
 
 
 async def main(names):

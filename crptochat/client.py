@@ -435,12 +435,15 @@ class ChatClient:
             status = self.kt.check_proof(peer.nick, peer.ik, proof)
         else:
             status = self.kt.status(peer.nick, peer.ik)
-        if status == ktmonitor.MISSING and not final and not self.guest:
-            # it may have registered after our last read of the log: read again first
+        if status in (ktmonitor.MISSING, ktmonitor.LOOKUP) and not final and not self.guest:
+            # it may have registered after our last read of the log, or its entry is under
+            # a VRF index not learned yet: read again / ask for the VRF proof first
             if not peer.kt_rechecking:
                 peer.kt_rechecking = True
-                self.spawn(self._kt_recheck(peer))
+                self.spawn(self._kt_recheck(peer, lookup=status == ktmonitor.LOOKUP))
             return peer.kt
+        if status == ktmonitor.LOOKUP:
+            status = ktmonitor.MISSING      # the server did not give a valid VRF proof for it
         peer.kt = status
         # the user's own decision (/verify, or accepting a changed key) wins over the log
         chosen = self.store.is_accepted(peer.nick)
@@ -473,8 +476,12 @@ class ChatClient:
             if head:
                 payload["kth"] = head
 
-    async def _kt_recheck(self, peer: Peer) -> None:
+    async def _kt_recheck(self, peer: Peer, lookup: bool = False) -> None:
         try:
+            if lookup:
+                reply = await self.request({"t": "kt_proof", "nick": peer.nick})
+                if isinstance(reply, dict):
+                    self.kt.learn_from(peer.nick, reply.get("kt"))
             await self.kt.sync()
         except (ChatError, ProtocolError, OSError):
             pass
@@ -661,6 +668,8 @@ class ChatClient:
         if nick.lower() == self.key:
             raise ChatError("esse é você")
         reply = await self.request({"t": "whois", "nick": nick})
+        if not self.guest:
+            self.kt.learn_from(nick, reply.get("kt"))     # the VRF index of the nick in the log
         try:
             peer = self._learn(reply["user"])
         except (ProtocolError, KeyError, TypeError) as exc:

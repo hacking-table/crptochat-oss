@@ -27,7 +27,7 @@ import time
 from collections import Counter, deque
 
 from . import __version__
-from . import crypto, kt
+from . import crypto, kt, vrf
 from .ratelimit import Bucket, Limits, SessionLimits, Strikes, recall, remember
 from .protocol import (
     DEFAULT_PORT,
@@ -133,6 +133,10 @@ CREATE TABLE IF NOT EXISTS kt_log (
     idx        INTEGER PRIMARY KEY,
     nick_lower TEXT NOT NULL,
     entry      BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kt_vrf (
+    nick_lower TEXT PRIMARY KEY,
+    proof      BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kt_cosigs (
     witness BLOB PRIMARY KEY,
@@ -1539,6 +1543,17 @@ class Server:
             self._kt_key = crypto.ed_generate()
             self.db.execute("INSERT INTO meta VALUES ('kt_key', ?)", (crypto.ed_seed(self._kt_key),))
         self.kt_public = crypto.ed_pub(self._kt_key)
+        # A separate key for the VRF that names nicks in the entries (phase 5b),
+        # announced with a signature of the log key.
+        row = self.db.execute("SELECT value FROM meta WHERE key='kt_vrf_key'").fetchone()
+        if row:
+            self._kt_vrf_seed = bytes(row[0])
+        else:
+            self._kt_vrf_seed = os.urandom(32)
+            self.db.execute("INSERT INTO meta VALUES ('kt_vrf_key', ?)", (self._kt_vrf_seed,))
+        self.kt_vrf_public = vrf.public_key(self._kt_vrf_seed)
+        self.kt_vrf_announce = {"key": b64e(self.kt_vrf_public),
+                                "sig": b64e(kt.sign_vrf_key(self._kt_key, self.kt_vrf_public))}
         self.kt = kt.Tree()
         for idx, entry in self.db.execute("SELECT idx, entry FROM kt_log ORDER BY idx"):
             if idx != len(self.kt):
@@ -1553,9 +1568,21 @@ class Server:
             self.kt.append(self._kt_record(nick_lower, bytes(ik), created))
         self._kt_sign()
 
+    def _kt_vrf_proof(self, nick_lower: str) -> bytes:
+        """The VRF proof for a nick. Computed once and kept: proving uses the secret
+        key, and Python arithmetic is not constant time (see vrf.py). The caller commits."""
+        row = self.db.execute("SELECT proof FROM kt_vrf WHERE nick_lower=?", (nick_lower,)).fetchone()
+        if row:
+            return bytes(row[0])
+        proof = vrf.prove(self._kt_vrf_seed, kt.vrf_alpha(nick_lower))
+        self.db.execute("INSERT INTO kt_vrf (nick_lower, proof) VALUES (?,?)", (nick_lower, proof))
+        return proof
+
     def _kt_record(self, nick_lower: str, ik: bytes, created: int) -> bytes:
-        """Write the next entry of the log (the caller commits) and return its leaf hash."""
-        entry = kt.entry(nick_lower, ik, created)
+        """Write the next entry of the log (the caller commits) and return its leaf hash.
+        The entry names the nick only by its VRF index (kt2)."""
+        index = kt.vrf_index(vrf.proof_to_hash(self._kt_vrf_proof(nick_lower)))
+        entry = kt.entry_v2(index, ik, created)
         self.db.execute("INSERT INTO kt_log (idx, nick_lower, entry) VALUES (?,?,?)",
                         (len(self.kt), nick_lower, entry))
         return kt.leaf_hash(entry)
@@ -1577,7 +1604,12 @@ class Server:
         if not row:
             return None
         size = self.kt_head["size"]
-        return {"i": row[0], "entry": b64e(bytes(row[1])), "size": size,
+        known = self.db.execute("SELECT 1 FROM kt_vrf WHERE nick_lower=?", (nick_lower,)).fetchone()
+        proof = self._kt_vrf_proof(nick_lower)
+        if not known:
+            self.db.commit()       # a kt1 entry from before phase 5b: its VRF proof is made now, once
+        # the VRF proof goes along even for a kt1 entry: the owner uses it to watch the kt2 namespace
+        return {"i": row[0], "entry": b64e(bytes(row[1])), "size": size, "vrf": b64e(proof),
                 "path": [b64e(p) for p in self.kt.inclusion_proof(row[0], size)]}
 
     @staticmethod
@@ -1588,7 +1620,8 @@ class Server:
         return value
 
     def _op_kt_head(self, sess: Session, msg: dict) -> dict:
-        return {"head": self.kt_head, "key": b64e(self.kt_public), "cosigs": self._kt_cosigs()}
+        return {"head": self.kt_head, "key": b64e(self.kt_public), "cosigs": self._kt_cosigs(),
+                "vrf": self.kt_vrf_announce}
 
     def _kt_cosigs(self) -> list[dict]:
         """The latest cosignature of each configured witness."""

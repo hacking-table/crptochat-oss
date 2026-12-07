@@ -807,13 +807,16 @@ log. O desenho completo e as próximas fases estão em
   atualizar o servidor, as contas que já existiam entram no log uma vez, na
   ordem de registro.
 - **Conteúdo de cada entrada:** nick, chave e **dia** do registro. A hora não
-  entra.
+  entra. Desde a fase 5b, o nick entra só como um **índice VRF** (veja
+  abaixo).
 - **Chave do log:** gerada na primeira vez que o servidor sobe e guardada no
   `registry.db`. O banner mostra a fingerprint dela (`log de chaves: …`) para o
   operador publicar junto com a do certificado.
 - **Operações:**
-  - `kt_head`: a cabeça assinada e a chave do log;
-  - `kt_proof {nick}`: prova de inclusão da entrada do nick;
+  - `kt_head`: a cabeça assinada e a chave do log (e, desde a 5b, a chave
+    pública do VRF, assinada pela chave do log);
+  - `kt_proof {nick}`: prova de inclusão da entrada do nick (com a prova VRF
+    do índice, desde a 5b);
   - `kt_consistency {old, new}`: prova de que o log só cresceu;
   - `kt_entries {start}`: as entradas em ordem, até 256 por pedido, só para
     contas registradas.
@@ -918,6 +921,35 @@ crptochat-server --kt-witness CHAVE_PUBLICA_DA_TESTEMUNHA ...
   cossinaturas não ajuda o servidor: o cliente avisa do mesmo jeito.
 - As testemunhas escolhidas ficam no `key_log.json` e sobrevivem ao
   `/log reset`.
+
+**Fase 5b: o log não entrega a lista de nicks.** Até aqui, quem lia o log
+inteiro levava junto a lista de todos os usuários do servidor. Agora cada
+entrada nova traz, no lugar do nick, um **índice VRF**: a saída de uma função
+aleatória verificável (ECVRF-EDWARDS25519-SHA512-TAI, RFC 9381) sobre o nick,
+calculada com uma chave secreta do servidor.
+
+- **Sem a chave secreta, o índice não diz de quem é a entrada**, e não dá para
+  testar palpites offline contra o log. Palpite só consultando o servidor, um
+  por vez, como já acontece com o `whois`.
+- **O servidor não consegue apontar um nick para a entrada de outro:** ele
+  entrega, junto com o `whois`, o `prekey_bundle` e o `kt_proof`, uma **prova
+  VRF** de que aquele índice é o daquele nick. O cliente confere a prova com a
+  chave pública do VRF, que vem na `kt_head` assinada pela chave do log e fica
+  fixada junto com ela. Chave do VRF trocada é alerta, como a do log.
+- **Contato visto só num canal** (sem `whois`): o cliente pede a prova VRF do
+  nick antes de dizer o que o log tem sobre ele. Se o servidor não der uma
+  prova válida, a chave fica "não confirmada".
+- **O seu nick:** ao ler o log, o cliente pede a prova VRF do próprio nick e
+  continua vigiando se aparece outra chave para você.
+- **Logs de antes da 5b:** as entradas antigas (com o nick) continuam valendo;
+  o log é só de acréscimo e não pode ser reescrito. Uma entrada nova, por
+  índice VRF, com outra chave para um nick que já estava no log é segunda
+  entrada e vira alerta, para o dono e para quem já procurou aquele nick.
+- **As provas VRF ficam guardadas** no servidor (tabela `kt_vrf`): cada nick é
+  provado uma vez. A implementação é em Python puro e não é de tempo
+  constante; guardar as provas reduz o que um atacante consegue medir. Se a
+  chave secreta do VRF vazar, o pior caso é voltar ao que era antes: dá para
+  enumerar os nicks a partir do log. As chaves de ninguém ficam expostas.
 
 ### Atualizações
 
@@ -1351,6 +1383,7 @@ crptochat/
   kt.py        log de transparência de chaves (árvore de Merkle do RFC 9162)
   ktmonitor.py o lado do cliente: fixa a chave do log, confere cabeças, entradas e a fofoca
   ktaudit.py   auditor e testemunha do log de chaves (python -m crptochat.kt audit | witness)
+  vrf.py       ECVRF-EDWARDS25519-SHA512-TAI (RFC 9381): o índice VRF das entradas do log
   protocol.py  formato de fio (JSON por linha)
   server.py    relay cego + registro de nicks/canais
   stats.py     contadores agregados e socket local do painel

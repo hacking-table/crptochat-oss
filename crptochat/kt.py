@@ -13,6 +13,12 @@ Ed25519 used everywhere else in the project.
 The first entry of a nick is the only valid one: the server never accepts
 another key for a registered nick, so a second entry for the same nick is, by
 itself, proof that the server misbehaved.
+
+Two entry formats (phase 5b): ``kt1`` carries the nick in clear; ``kt2``
+carries VRF(nick) instead (vrf.py), so the log does not hand out the list of
+nicks. A server writes only ``kt2`` from phase 5b on; ``kt1`` entries already
+published stay where they are (the log is append-only). The VRF key is
+announced with a signature of the log key, so clients pin it with the log.
 """
 
 from __future__ import annotations
@@ -24,6 +30,10 @@ from . import crypto
 
 ENTRY_TAG = b"kt1"
 HEAD_TAG = b"crptochat kt head v1\x00"
+ENTRY_TAG_V2 = b"kt2"
+VRF_KEY_TAG = b"crptochat kt vrf key v1\x00"
+VRF_ALPHA_TAG = b"crptochat nick v1\x00"
+INDEX_LEN = 32
 COSIGN_TAG = b"crptochat kt cosign v1\x00"
 LEAF_PREFIX = b"\x00"
 NODE_PREFIX = b"\x01"
@@ -45,8 +55,58 @@ def entry(nick_lower: str, ik: bytes, created: int) -> bytes:
     return ENTRY_TAG + bytes([len(name)]) + name + ik + struct.pack(">I", max(created, 0) // DAY)
 
 
-def parse_entry(data: bytes) -> tuple[str, bytes, int]:
-    """(nick_lower, ik, day) of an entry, or ValueError."""
+def entry_v2(index: bytes, ik: bytes, created: int) -> bytes:
+    """An entry that names the nick only by its VRF index (see vrf_alpha)."""
+    if len(index) != INDEX_LEN or len(ik) != 32:
+        raise ValueError("entrada do log inválida")
+    return ENTRY_TAG_V2 + index + ik + struct.pack(">I", max(created, 0) // DAY)
+
+
+def vrf_alpha(nick_lower: str) -> bytes:
+    """What the VRF is computed over: the nick, with a domain tag."""
+    if not nick_lower or nick_lower != nick_lower.lower():
+        raise ValueError("nick inválido para o log")
+    return VRF_ALPHA_TAG + nick_lower.encode()
+
+
+def vrf_index(output: bytes) -> bytes:
+    """The index of a nick in kt2 entries: the first 32 bytes of its VRF output."""
+    return output[:INDEX_LEN]
+
+
+def entry_key(name: str | bytes) -> str:
+    """One namespace for both formats: the nick itself, or "vrf:" and the index in
+    hex (nicks cannot contain ':')."""
+    return name if isinstance(name, str) else "vrf:" + name.hex()
+
+
+def vrf_key_message(vrf_public: bytes) -> bytes:
+    if len(vrf_public) != 32:
+        raise ValueError("chave do VRF inválida")
+    return VRF_KEY_TAG + vrf_public
+
+
+def sign_vrf_key(log_key, vrf_public: bytes) -> bytes:
+    return crypto.sign(log_key, vrf_key_message(vrf_public))
+
+
+def verify_vrf_key(log_public: bytes, vrf_public: bytes, signature: bytes) -> bool:
+    try:
+        message = vrf_key_message(vrf_public)
+    except ValueError:
+        return False
+    return crypto.verify(log_public, signature, message)
+
+
+def parse_entry(data: bytes) -> tuple[str | bytes, bytes, int]:
+    """(name, ik, day) of an entry, or ValueError. The name is the nick (kt1)
+    or its 32-byte VRF index (kt2)."""
+    if data.startswith(ENTRY_TAG_V2):
+        if len(data) != len(ENTRY_TAG_V2) + INDEX_LEN + 32 + 4:
+            raise ValueError("entrada do log inválida")
+        start = len(ENTRY_TAG_V2)
+        (day,) = struct.unpack(">I", data[start + INDEX_LEN + 32:])
+        return data[start:start + INDEX_LEN], data[start + INDEX_LEN:start + INDEX_LEN + 32], day
     if len(data) < len(ENTRY_TAG) + 1 or not data.startswith(ENTRY_TAG):
         raise ValueError("entrada do log inválida")
     size = data[len(ENTRY_TAG)]

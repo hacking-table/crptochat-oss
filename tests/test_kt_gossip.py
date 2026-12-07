@@ -33,7 +33,13 @@ def split_view(server, victims, nick, fake_ik, drop_last=False, hide_cosigs=Fals
         rows = [bytes(r[0]) for r in server.db.execute("SELECT entry FROM kt_log ORDER BY idx")]
         if drop_last:
             rows = rows[:-1]
-        rows = [kt.entry(nick, fake_ik, 0) if kt.parse_entry(e)[0] == nick else e for e in rows]
+        row = server.db.execute("SELECT entry FROM kt_log WHERE nick_lower=? ORDER BY idx",
+                                (nick.lower(),)).fetchone()
+        if row:
+            real_entry = bytes(row[0])
+            name = kt.parse_entry(real_entry)[0]      # the nick (kt1) or its VRF index (kt2), kept as is
+            fake = kt.entry_v2(name, fake_ik, 0) if isinstance(name, bytes) else kt.entry(name, fake_ik, 0)
+            rows = [fake if e == real_entry else e for e in rows]
         tree = kt.Tree()
         for e in rows:
             tree.append(kt.leaf_hash(e))
@@ -51,6 +57,8 @@ def split_view(server, victims, nick, fake_ik, drop_last=False, hide_cosigs=Fals
         size, root, ts = len(tree), tree.root(), int(time.time() * 1000)
         reply = {"key": b64e(server.kt_public), "head": {
             "size": size, "root": b64e(root), "ts": ts, "sig": b64e(kt.sign_head(server._kt_key, size, root, ts))}}
+        if hasattr(server, "kt_vrf_announce"):
+            reply["vrf"] = server.kt_vrf_announce
         if hide_cosigs is False and hasattr(server, "_kt_cosigs"):
             reply["cosigs"] = server._kt_cosigs()
         return reply
@@ -86,7 +94,8 @@ def test_a_split_view_is_caught_by_a_head_inside_a_message(home):
             await alice.kt.sync()
             await carol.kt.sync()
             assert alice.kt.usable and alice.kt.head["size"] == carol.kt.head["size"] == 3
-            assert alice.kt.index["bob"][1] == fake                    # alice's log lies, consistently
+            alice.kt.learn_from("bob", (await alice.request({"t": "kt_proof", "nick": "bob"}))["kt"])
+            assert alice.kt._first("bob")[1] == fake                   # alice's log lies, consistently
 
             await carol.send_dm("alice", "oi")
             await until(lambda: alice.kt.broken is not None)

@@ -10,7 +10,7 @@ import time
 import pytest
 from test_e2e import Harness, run, until
 
-from crptochat import crypto, kt, mailbox
+from crptochat import crypto, kt, mailbox, vrf
 from crptochat.client import ChatError
 from crptochat.protocol import b64d
 from crptochat.server import Server
@@ -153,10 +153,14 @@ def head_of(reply):
     return key, head["size"], root
 
 
-def check_proof(proof, size, root, nick, ik):
+def check_proof(proof, size, root, nick, ik, vrf_pub):
+    """The entry is the nick's: its index is the VRF output of the nick, proven
+    with the VRF key the log signed."""
     assert proof["size"] == size
     entry = b64d(proof["entry"])
-    assert kt.parse_entry(entry)[:2] == (nick, ik)
+    output = vrf.verify(vrf_pub, kt.vrf_alpha(nick), b64d(proof["vrf"], vrf.PROOF_LEN))
+    assert output is not None
+    assert kt.parse_entry(entry)[:2] == (kt.vrf_index(output), ik)
     path = [b64d(p, 32) for p in proof["path"]]
     assert kt.verify_inclusion(kt.leaf_hash(entry), proof["i"], size, path, root)
 
@@ -165,10 +169,14 @@ def test_registrations_go_into_the_signed_log(home):
     async def main():
         async with Harness(home) as h:
             alice = await h.client("alice")
-            key, size, root = head_of(await alice.request({"t": "kt_head"}))
+            reply = await alice.request({"t": "kt_head"})
+            key, size, root = head_of(reply)
             assert size == 1 and key == h.server.kt_public
+            # the VRF key comes signed by the log key
+            vrf_pub = b64d(reply["vrf"]["key"], 32)
+            assert kt.verify_vrf_key(key, vrf_pub, b64d(reply["vrf"]["sig"], 64))
             check_proof((await alice.request({"t": "kt_proof", "nick": "alice"}))["kt"], 1, root,
-                        "alice", alice.identity.ik)
+                        "alice", alice.identity.ik, vrf_pub)
 
             bob = await h.client("Bob")
             key2, size2, root2 = head_of(await alice.request({"t": "kt_head"}))
@@ -179,17 +187,20 @@ def test_registrations_go_into_the_signed_log(home):
 
             # whois and the prekey bundle carry the proof, no extra round trip
             who = await alice.request({"t": "whois", "nick": "bob"})
-            check_proof(who["kt"], 2, root2, "bob", bob.identity.ik)
+            check_proof(who["kt"], 2, root2, "bob", bob.identity.ik, vrf_pub)
             await until(lambda: h.server.db.execute(
                 "SELECT COUNT(*) FROM onetime_keys WHERE nick_lower='bob'").fetchone()[0] == mailbox.OPK_TARGET)
             bundle = await alice.request({"t": "prekey_bundle", "nick": "bob"})
-            check_proof(bundle["kt"], 2, root2, "bob", bob.identity.ik)
+            check_proof(bundle["kt"], 2, root2, "bob", bob.identity.ik, vrf_pub)
 
             # what a monitor reads: every entry, in order, for registered accounts only
             entries = await bob.request({"t": "kt_entries", "start": 0})
             assert entries["size"] == 2
             assert [kt.parse_entry(b64d(e))[:2] for e in entries["entries"]] == [
-                ("alice", alice.identity.ik), ("bob", bob.identity.ik)]
+                (name_of(h.server, "alice"), alice.identity.ik), (name_of(h.server, "bob"), bob.identity.ik)]
+            # and they do not list the nicks: only VRF indexes
+            raw = b"".join(b64d(e) for e in entries["entries"]).lower()
+            assert b"alice" not in raw and b"bob" not in raw
             assert (await bob.request({"t": "kt_entries", "start": 1}))["entries"] == entries["entries"][1:]
 
             ident = Identity("guest", crypto.ed_generate())
@@ -237,6 +248,11 @@ def old_database(path, users):
     db.close()
 
 
+def name_of(server, nick):
+    """The VRF index that names ``nick`` in the log of ``server``."""
+    return kt.vrf_index(vrf.proof_to_hash(server._kt_vrf_proof(nick.lower())))
+
+
 def log_rows(server):
     return [kt.parse_entry(bytes(r[0]))[:2] for r in server.db.execute("SELECT entry FROM kt_log ORDER BY idx")]
 
@@ -250,17 +266,16 @@ def test_existing_accounts_enter_the_log_once(tmp_path):
     old_database(path, [("Carol", keys["carol"], 300), ("alice", keys["alice"], 100), ("bob", keys["bob"], 200)])
 
     first = Server(path)
-    assert log_rows(first) == [("alice", keys["alice"]), ("bob", keys["bob"]), ("carol", keys["carol"])]
-    root, public = first.kt.root(), first.kt_public
+    assert log_rows(first) == [(name_of(first, n), keys[n]) for n in ("alice", "bob", "carol")]
+    root, public, vrf_public = first.kt.root(), first.kt_public, first.kt_vrf_public
     first.db.execute("INSERT INTO users (nick_lower, nick, ik, created) VALUES ('dave','dave',?,400)",
                      (keys["dave"],))       # as an older server would: no log entry
     first.db.commit()
     first.db.close()
 
     second = Server(path)
-    assert second.kt_public == public
-    assert log_rows(second) == [
-        ("alice", keys["alice"]), ("bob", keys["bob"]), ("carol", keys["carol"]), ("dave", keys["dave"])]
+    assert second.kt_public == public and second.kt_vrf_public == vrf_public    # the same VRF key, kept
+    assert log_rows(second) == [(name_of(second, n), keys[n]) for n in ("alice", "bob", "carol", "dave")]
     assert kt.verify_consistency(3, 4, root, second.kt.root(), second.kt.consistency_proof(3))
     root4 = second.kt.root()
     second.db.close()
