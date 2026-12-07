@@ -296,8 +296,14 @@ class Store:
     def accept_key(self, nick: str, ik: bytes, verified: bool = False) -> None:
         """Replace the pinned key after the user confirmed the change."""
         table = self._users.setdefault(self.server_id, {})
-        table[nick.lower()] = {"nick": nick, "ik": b64e(ik), "verified": verified}
+        # "accepted": the user chose this key, it was not just the first one seen (TOFU)
+        table[nick.lower()] = {"nick": nick, "ik": b64e(ik), "verified": verified, "accepted": True}
         _write_private(self._users_path, self._users)
+
+    def is_accepted(self, nick: str) -> bool:
+        """The pinned key was confirmed by the user (/verify or an accepted change)."""
+        entry = self._users.get(self.server_id, {}).get(nick.lower(), {})
+        return bool(entry.get("verified") or entry.get("accepted"))
 
     def is_verified(self, nick: str) -> bool:
         return bool(self._users.get(self.server_id, {}).get(nick.lower(), {}).get("verified"))
@@ -352,6 +358,20 @@ class Store:
         data[self.server_id] = current
         _write_private(path, data)
         return changed
+
+    # --- key transparency: what this machine checked of the server's log ---
+    def kt_state(self) -> dict:
+        state = _read(os.path.join(config_dir(), "key_log.json"), {}).get(self.server_id)
+        return state if isinstance(state, dict) else {}
+
+    def save_kt_state(self, state: dict | None) -> None:
+        path = os.path.join(config_dir(), "key_log.json")
+        data = _read(path, {})
+        if state is None:
+            data.pop(self.server_id, None)
+        else:
+            data[self.server_id] = state
+        _write_private(path, data)
 
     # --- servers ---------------------------------------------------------
     def server_pin(self) -> str | None:

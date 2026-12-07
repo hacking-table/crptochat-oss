@@ -23,6 +23,15 @@ python3 lab/redteam/attacks.py s2 s5    # só alguns
 | S5 | Alterar um bit / reenviar uma mensagem direta | Alterada: descartada. Reenviada: exibida uma vez, antes e depois da primeira resposta (corrigido na 1.21.1; antes disso, enquanto o outro não respondia, o envelope v1 podia ser reenviado). |
 | S6 | Remover a prekey pós-quântica antes do **primeiro** recado offline | Limite do primeiro contato: o recado sai só com X25519, e o cliente avisa. Depois de ver a prekey ML-KEM uma vez, ele recusa (`tests/test_pq.py`). |
 | S7 | Reenviar uma mensagem de canal (aberto e privado) | Exibida uma vez. |
+| S2b | O MITM do S2 num servidor só, com o log de chaves: a chave falsa de bob não é a do log | Recusado (`kt_conflict`): mensagens bloqueadas até `/verify`. Se o servidor publicar a chave falsa no log para ela passar, o próprio bob recebe o alerta de outra chave para o nick dele. |
+| S8 | Reescrever uma entrada já publicada do log e continuar assinando | O cliente que já tinha uma cabeça recusa a nova (sem prova de consistência), para de usar o log e guarda as duas cabeças como evidência. |
+| S10 | Entregar a chave sem a prova do log (sessão anônima) | A chave fica "não confirmada" e o cliente avisa. |
+
+O S2 continua funcionando porque usa **dois servidores**, um para cada lado:
+para o log de chaves é a visão dividida (cada pessoa vê um log diferente), que
+só a comparação de cabeças entre pessoas pega, na fase 3 da
+[ADR 0001](../../docs/adr/0001-transparencia-de-chaves.md). Num servidor só, o
+mesmo ataque é o S2b, que o log já bloqueia.
 
 "Funciona" em S2, S4 (sem `--pin`) e S6 não é bug escondido: é o modelo de
 confiança no primeiro uso, o mesmo do Signal sem conferir o número de segurança.

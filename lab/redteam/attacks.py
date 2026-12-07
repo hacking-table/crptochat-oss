@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 LAB = Path(tempfile.mkdtemp(prefix="crptochat-redteam-"))
 os.environ["CRPTOCHAT_HOME"] = str(LAB / "cfg")          # nunca o ~/.config de verdade
 
-from crptochat import crypto  # noqa: E402
+from crptochat import crypto, kt  # noqa: E402
 from crptochat.client import ChatClient, ChatError  # noqa: E402
 from crptochat.protocol import b64d, b64e  # noqa: E402
 from crptochat.server import Server, ensure_cert, make_ssl_context  # noqa: E402
@@ -85,11 +85,11 @@ class Lab:
         return srv, port
 
     async def client(self, port: int, nick: str, *, identity: Identity | None = None, tls: bool = False,
-                     pin: str | None = None, store_id: str | None = None) -> ChatClient:
+                     pin: str | None = None, store_id: str | None = None, guest: bool = False) -> ChatClient:
         ident = identity or Identity.create(nick, PW, key_dir=str(self.dir / f"keys-{nick}-{port}"))
         events: list = []
         client = ChatClient(HOST, port, ident, Store(store_id or f"{self.dir.name}:{port}:{nick}"),
-                            lambda k, d: events.append((k, d)), tls=tls, pin=pin,
+                            lambda k, d: events.append((k, d)), tls=tls, pin=pin, guest=guest,
                             download_dir=str(self.dir / f"dl-{nick}"))
         client.events = events
         task = asyncio.create_task(client.run())
@@ -382,8 +382,96 @@ async def s7_channel_replay():
             await lab.close()
 
 
+def _impersonate(srv: Server, nick: str) -> bytes:
+    """O servidor passa a entregar, para todo mundo, uma chave dele no lugar da de ``nick``
+    (com a chave de sessão assinada corretamente). O log continua com a verdadeira."""
+    mallory, dh = crypto.ed_generate(), crypto.x_pub(crypto.x_generate())
+    sess = srv.sessions[nick]
+    record = {"nick": sess.nick, "ik": b64e(crypto.ed_pub(mallory)), "dh": b64e(dh),
+              "dh_sig": b64e(crypto.sign(mallory, crypto.dh_message(sess.nick, dh)))}
+    sess.public = lambda: dict(record)
+    return crypto.ed_pub(mallory)
+
+
+async def s2b_first_contact_mitm_with_log():
+    """O mesmo MITM do S2, num servidor só, agora com o log de chaves."""
+    print("\nS2b · MITM no primeiro contato, num servidor com log de chaves")
+    lab = Lab("s2b")
+    try:
+        srv, port = await lab.server("s2b")
+        await lab.client(port, "bob")
+        _impersonate(srv, "bob")                      # a chave de bob registrada no log é a verdadeira
+        alice = await lab.client(port, "alice")
+        await alice.kt.sync()
+        await alice.resolve("bob")
+        try:
+            await alice.send_dm("bob", "SEGREDO-PRIMEIRO-CONTATO")
+            outcome = "ENVIOU para a chave do atacante"
+        except ChatError as exc:
+            outcome = f"recusado ({exc.code}); alerta kt_conflict: {any(k == 'kt_conflict' for k, _ in alice.events)}"
+        note("S2b", "entregar a alice uma chave falsa de bob, que não é a do log",
+             "recusado: a chave contradiz o log; mensagens bloqueadas até /verify", outcome)
+
+        # Para enganar de forma verificável, o servidor tem de pôr a chave falsa no log.
+        # Aí o próprio bob vê uma segunda entrada para o nick dele.
+        bob = lab.clients[0][0]
+        srv._kt_publish(srv._kt_record("bob", crypto.ed_pub(crypto.ed_generate()), 0))
+        srv.db.commit()
+        await bob.kt.sync()
+        seen = [d["text"] for k, d in bob.events if k == "kt_alert"]
+        note("S2b", "publicar a chave falsa no log para ela passar na conferência",
+             "bob vê outra entrada para o nick dele e recebe o alerta, com evidência guardada",
+             f"alertas de bob: {seen!r}")
+    finally:
+        await lab.close()
+
+
+async def s8_rewritten_log():
+    """O operador reescreve o log (troca uma entrada antiga) e continua assinando."""
+    print("\nS8 · log de chaves reescrito")
+    lab = Lab("s8")
+    try:
+        srv, port = await lab.server("s8")
+        alice = await lab.client(port, "alice")
+        await lab.client(port, "bob")
+        await alice.kt.sync()
+        srv.db.execute("UPDATE kt_log SET entry=? WHERE nick_lower='bob'",
+                       (kt.entry("bob", crypto.ed_pub(crypto.ed_generate()), 0),))
+        srv.db.commit()
+        srv._kt_open()                                # recalcula e assina a raiz do log adulterado
+        await lab.client(port, "carol")               # e o log cresce, para o tamanho não denunciar
+        await alice.kt.sync()
+        note("S8", "trocar a chave de bob numa entrada já publicada e assinar o log novo",
+             "alice recusa a cabeça nova (sem prova de consistência) e guarda as duas cabeças",
+             f"log fora de uso: {alice.kt.broken!r}; evidências guardadas: {len(alice.kt.evidence)}")
+    finally:
+        await lab.close()
+
+
+async def s10_key_without_proof():
+    """O servidor entrega uma chave sem a prova de inclusão no log."""
+    print("\nS10 · chave entregue sem prova do log")
+    lab = Lab("s10")
+    try:
+        srv, port = await lab.server("s10")
+        await lab.client(port, "bob")
+        whois = srv._op_whois
+        srv._op_whois = lambda sess, msg: {k: v for k, v in whois(sess, msg).items() if k != "kt"}
+        ident = Identity("guest", crypto.ed_generate())
+        anon = await lab.client(port, crypto.guest_nick(ident.ik), identity=ident, store_id="s10-anon", guest=True)
+        await anon.kt.sync()
+        peer = await anon.resolve("bob")
+        warned = any("não está no log" in d["text"] for k, d in anon.events if k == "system")
+        note("S10", "responder ao whois de uma sessão anônima sem o campo kt",
+             "a chave fica como não confirmada pelo log e o cliente avisa",
+             f"estado no log: {peer.kt}; aviso mostrado: {warned}")
+    finally:
+        await lab.close()
+
+
 SCENARIOS = {"s1": s1_passive_relay, "s2": s2_first_contact_mitm, "s3": s3_key_swap_after_contact,
-             "s4": s4_tls_mitm, "s5": s5_tamper_and_replay, "s6": s6_pq_downgrade, "s7": s7_channel_replay}
+             "s4": s4_tls_mitm, "s5": s5_tamper_and_replay, "s6": s6_pq_downgrade, "s7": s7_channel_replay,
+             "s2b": s2b_first_contact_mitm_with_log, "s8": s8_rewritten_log, "s10": s10_key_without_proof}
 
 
 async def main(names):
