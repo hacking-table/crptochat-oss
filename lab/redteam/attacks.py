@@ -21,6 +21,7 @@ import os
 import ssl
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -469,9 +470,69 @@ async def s10_key_without_proof():
         await lab.close()
 
 
+async def s9_split_view():
+    """O servidor mostra a alice um log em que a chave de bob é a do atacante, e o
+    verdadeiro para os outros. A própria alice não tem como ver a mentira sozinha."""
+    print("\nS9 · visão dividida do log de chaves")
+    lab = Lab("s9")
+    try:
+        srv, port = await lab.server("s9")
+        await lab.client(port, "bob")
+        carol = await lab.client(port, "carol")
+        fake = crypto.ed_pub(crypto.ed_generate())
+        real_head, real_cons, real_entries = srv._op_kt_head, srv._op_kt_consistency, srv._op_kt_entries
+
+        def forked():
+            rows = [bytes(r[0]) for r in srv.db.execute("SELECT entry FROM kt_log ORDER BY idx")]
+            rows = [kt.entry("bob", fake, 0) if kt.parse_entry(e)[0] == "bob" else e for e in rows]
+            tree = kt.Tree()
+            for e in rows:
+                tree.append(kt.leaf_hash(e))
+            return rows, tree
+
+        def is_alice(sess):
+            return (sess.nick or "").lower() == "alice"
+
+        def head(sess, msg):
+            if not is_alice(sess):
+                return real_head(sess, msg)
+            _, tree = forked()
+            size, root, ts = len(tree), tree.root(), int(time.time() * 1000)
+            return {"key": b64e(srv.kt_public), "head": {"size": size, "root": b64e(root), "ts": ts,
+                                                         "sig": b64e(kt.sign_head(srv._kt_key, size, root, ts))}}
+
+        def consistency(sess, msg):
+            if not is_alice(sess):
+                return real_cons(sess, msg)
+            return {"path": [b64e(p) for p in forked()[1].consistency_proof(msg["old"], msg["new"])]}
+
+        def entries(sess, msg):
+            if not is_alice(sess):
+                return real_entries(sess, msg)
+            rows = forked()[0]
+            return {"start": msg["start"], "size": len(rows), "entries": [b64e(e) for e in rows[msg["start"]:]]}
+        srv._op_kt_head, srv._op_kt_consistency, srv._op_kt_entries = head, consistency, entries
+
+        alice = await lab.client(port, "alice")
+        await alice.kt.sync()
+        before = alice.kt.usable and alice.kt.index.get("bob", (0, b""))[1] == fake
+        note("S9", "mostrar a alice um log próprio, assinado pela chave do log, com a chave falsa de bob",
+             "sozinha, alice não percebe (o log dela é coerente)",
+             f"log de alice coerente e com a chave falsa de bob: {before}")
+        await carol.kt.sync()
+        await carol.send_dm("alice", "oi alice")          # a mensagem leva, cifrada, a cabeça que carol viu
+        caught = await until(lambda: alice.kt.broken is not None)
+        note("S9", "carol (que vê o log verdadeiro) manda uma mensagem qualquer para alice",
+             "alice compara as cabeças e acusa a visão dividida, com as duas cabeças assinadas como prova",
+             f"detectado={caught}: {alice.kt.broken!r}")
+    finally:
+        await lab.close()
+
+
 SCENARIOS = {"s1": s1_passive_relay, "s2": s2_first_contact_mitm, "s3": s3_key_swap_after_contact,
              "s4": s4_tls_mitm, "s5": s5_tamper_and_replay, "s6": s6_pq_downgrade, "s7": s7_channel_replay,
-             "s2b": s2b_first_contact_mitm_with_log, "s8": s8_rewritten_log, "s10": s10_key_without_proof}
+             "s2b": s2b_first_contact_mitm_with_log, "s8": s8_rewritten_log, "s9": s9_split_view,
+             "s10": s10_key_without_proof}
 
 
 async def main(names):

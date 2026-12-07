@@ -49,6 +49,7 @@ from .protocol import (
 from .store import Identity, Store
 
 MAX_TEXT = 4000
+GOSSIP_TEXT_MAX = 2000      # longer texts go without the key log head (it stays under the size limit)
 MAX_REACTION = 16           # characters of a reaction (an emoji, a short word)
 QUOTE = 80                  # characters of the replied-to message carried along
 
@@ -461,6 +462,16 @@ class ChatClient:
             self.sys(f"a chave de {peer.nick} não está no log de chaves do servidor: não confirmada. "
                      f"Confira por outro meio (/whois {peer.nick}, /verify {peer.nick})", "warn")
         return status
+
+    def _attach_head(self, payload: dict, target: str, text: str) -> None:
+        """Now and then a message carries the last signed head of the key log
+        this client saw (gossip): it is how a split view gets noticed. Older
+        clients ignore the field. Long texts go without it, to stay under the
+        size limit."""
+        if len(text) <= GOSSIP_TEXT_MAX:
+            head = self.kt.head_for(target)
+            if head:
+                payload["kth"] = head
 
     async def _kt_recheck(self, peer: Peer) -> None:
         try:
@@ -881,6 +892,7 @@ class ChatClient:
         payload = {"x": text, "id": mid, **(extra or {})}
         if ttl:
             payload["ttl"] = ttl
+        self._attach_head(payload, chan, text)
         copy, line_id = self._history_copy(ch, text)
         if line_id:
             payload["hid"] = line_id          # lets members skip this line when the history comes later
@@ -935,6 +947,8 @@ class ChatClient:
             return
         if isinstance(payload.get("hid"), str):
             self._seen_history(ch.name).add(payload["hid"][:64])      # already seen live
+        if "kth" in payload:
+            self.kt.heard(peer.nick, payload["kth"])
         note = _annotations(payload, ch.name, peer.nick)
         if note:
             self.emit(note[0], **note[1])
@@ -1020,6 +1034,8 @@ class ChatClient:
         kind = inner.get("k")
         if sent and kind not in ("dm", "ttl", "ci"):
             return
+        if kind == "dm" and "kth" in inner:
+            self.kt.heard(peer.nick, inner["kth"])
         if inner.get("kp") and not sent and crypto.HAS_MLKEM and "pq" in self.caps:
             try:
                 kp = b64d(inner["kp"], crypto.KEM_PUB)
@@ -1160,6 +1176,7 @@ class ChatClient:
             inner = {"k": "dm", "x": text, "id": mid, **(extra or {})}
             if ttl:
                 inner["ttl"] = ttl
+            self._attach_head(inner, "@" + peer.key, text)
             return inner
         peer, left = await self._send_or_leave(nick, content)
         self._emit_own("@" + peer.nick, text, mid, self.dm_ttl(peer.nick), content(peer))
