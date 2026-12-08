@@ -1,5 +1,6 @@
 # ▓▒░ CRPTOCHAT ░▒▓
 
+*English: [README.en.md](README.en.md)*
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/hacking-table/crptochat-oss/badge)](https://scorecard.dev/viewer/?uri=github.com/hacking-table/crptochat-oss)
 
 Chat para terminal Linux com **criptografia ponta a ponta**, servidor cego e
