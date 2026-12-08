@@ -1,5 +1,7 @@
 # ▓▒░ CRPTOCHAT ░▒▓
 
+*English: [README.en.md](README.en.md)*
+
 Chat para terminal Linux com **criptografia ponta a ponta**, servidor cego e
 transferência de arquivos **P2P**. O servidor só encaminha blobs cifrados: não
 consegue ler as conversas e, por padrão, não guarda histórico nenhum.
