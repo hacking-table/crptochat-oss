@@ -12,7 +12,10 @@ jobs:
           python-version: "3.12"
       # ffmpeg: real Opus encoder and voice masking. pass + gnupg: real vault tests.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg pass gnupg
-      - run: pip install -e ".[dev]"
+      # dependencies pinned by hash (requirements/README.md); the project itself without deps
+      - run: |
+          pip install --require-hashes -r requirements/ci.txt
+          pip install --no-deps -e .
       - run: pytest -q
       - run: python3 packaging/stamp_site.py
       - run: python -m crptochat.selftest

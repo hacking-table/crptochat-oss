@@ -24,12 +24,12 @@ jobs:
           python-version: "3.12"
       - name: Bandit
         run: |
-          pip install -q "bandit[toml]>=1.8"
+          pip install -q --require-hashes -r requirements/bandit.txt
           # config in pyproject.toml; every exception is marked "# nosec <id>" with a reason next to it
           bandit -q -c pyproject.toml -r crptochat
       - name: Semgrep (regras python e secrets)
         run: |
-          pip install -q semgrep
+          pip install -q --require-hashes -r requirements/semgrep.txt
           semgrep scan --config p/python --config p/secrets --severity ERROR --error --metrics=off \
             crptochat packaging .github
 
@@ -43,9 +43,8 @@ jobs:
           python-version: "3.12"
       - run: |
           python -m venv /tmp/audit
-          /tmp/audit/bin/pip install -q --upgrade pip
-          /tmp/audit/bin/pip install -q ".[web]" pip-audit
-          # audits what the project actually installs (crptochat itself is not on PyPI: skipped)
+          /tmp/audit/bin/pip install -q --require-hashes -r requirements/audit.txt
+          # audits the pinned runtime + web dependencies (crptochat itself is not on PyPI)
           /tmp/audit/bin/pip-audit --skip-editable --progress-spinner off
 
   secrets:
@@ -88,7 +87,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-      - run: pip install -q -e ".[dev]"
+      - run: |
+          pip install -q --require-hashes -r requirements/ci.txt
+          pip install -q --no-deps -e .
       - name: Campanha longa (10x a da suíte normal)
         env:
           CRPTOCHAT_FUZZ_SCALE: "10"
