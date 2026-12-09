@@ -15,6 +15,10 @@ from crptochat.ratelimit import DEFAULTS, Bucket, Limits, Strikes
 from crptochat.server import Refuse, Server
 from crptochat.store import Identity
 
+# The load tests time the relay, not the machine: a CI runner can be several
+# times slower than a laptop, so their time limits scale with this factor.
+SLOWDOWN = float(os.environ.get("CRPTOCHAT_TEST_SLOWDOWN", "1"))
+
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
@@ -301,16 +305,23 @@ def test_load_many_users_within_limits_all_delivered(home):
             await observer.join("#lobby")
             people = [await h.client(f"user{i:02d}") for i in range(30)]
             await asyncio.gather(*(p.join("#lobby") for p in people))
-            await until(lambda: all(p.key in observer.channels["#lobby"].recv for p in people), timeout=20)
+            # Wait for the whole channel to settle, not just the observer: each
+            # member exchanges sender keys (and checks the key log) with every
+            # other one. That is O(n²) work on the shared event loop, and if it is
+            # still running when the clock starts it is what gets timed (#67).
+            everyone = [observer, *people]
+            await until(lambda: all(q.key in c.channels["#lobby"].recv
+                                    for c in everyone for q in everyone if q is not c),
+                        timeout=60 * SLOWDOWN)
             started = time.monotonic()
             for round_ in range(5):
                 for p in people:
                     p.send_message("#lobby", f"{p.nick} {round_}")
                 await asyncio.sleep(0.05)
-            await until(lambda: len(messages(observer)) == 150, timeout=20)
+            await until(lambda: len(messages(observer)) == 150, timeout=20 * SLOWDOWN)
             elapsed = time.monotonic() - started
             assert h.server.counters["rate_limited"] == 0
-            assert elapsed < 10, elapsed
+            assert elapsed < 10 * SLOWDOWN, elapsed
     run(main())
 
 
