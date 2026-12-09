@@ -482,7 +482,10 @@ class ChatClient:
                 reply = await self.request({"t": "kt_proof", "nick": peer.nick})
                 if isinstance(reply, dict):
                     self.kt.learn_from(peer.nick, reply.get("kt"))
-            await self.kt.sync()
+            if self.kt.status(peer.nick, peer.ik) not in (ktmonitor.OK, ktmonitor.CONFLICT):
+                # not settled by what was read so far (the VRF proof was not all it
+                # lacked): it may have registered since the last read
+                await self.kt.sync()
         except (ChatError, ProtocolError, OSError):
             pass
         finally:
@@ -530,6 +533,7 @@ class ChatClient:
 
     async def close(self) -> None:
         self._closing = True
+        self.kt.flush()                 # VRF indexes learned in the last seconds
         await self.files.close()
         for task in list(self._tasks):
             task.cancel()
