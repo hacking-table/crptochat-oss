@@ -39,7 +39,8 @@ jobs:
         run: cd web && npm audit --package-lock-only --audit-level=moderate
       - name: crptochat (o servidor do teste ponta a ponta) e o Chromium do Playwright
         run: |
-          pip install -e ".[web]"
+          pip install --require-hashes -r requirements/web.txt
+          pip install --no-deps -e .
           cd web && npx --no-install playwright install --with-deps chromium
       - name: Build
         run: |
