@@ -259,6 +259,63 @@ navegador, por enquanto, **não há a camada pós-quântica** (fica só o X25519
 como nos clientes com `cryptography` < 47). A negociação de capacidades (`pq`)
 já trata isso com os outros clientes.
 
+## Conversa sem servidor (`p2p/`)
+
+Uma segunda página, separada do cliente acima: **sem Python, sem
+dependências, ~30 KB** de HTML, CSS e JavaScript (`p2p/`, publicada em
+`dist/p2p/`). Não fala com o servidor do crptochat nem com o protocolo dele:
+é uma conversa direta entre navegadores, por WebRTC, combinada por links.
+
+**Como se usa:** quem começa clica em *Criar convite* e manda o link para
+alguém (por qualquer mensageiro). Quem recebe abre o link e manda de volta o
+link de resposta; quem convidou abre esse link (pode ser em outra aba: a aba
+do convite recebe por `BroadcastChannel`) e a conversa começa. Os links
+levam só a descrição da conexão (SDP comprimido, ~650 caracteres) no
+fragmento (`#`), que o navegador não manda para quem serve a página; a página
+apaga o fragmento da barra de endereço assim que o lê.
+
+**Grupo:** qualquer pessoa da conversa pode convidar mais alguém (*convidar
+mais alguém*; um convite por pessoa). Quem entra é apresentado aos outros por
+quem convidou, e cada par abre sua própria ligação direta (malha completa,
+até 12 pessoas): a combinação dessas ligações passa por quem convidou, mas as
+mensagens vão direto de cada um para cada um. Quem sai avisa os outros; a
+conversa continua enquanto houver duas pessoas.
+
+**Segurança:**
+
+- O conteúdo vai cifrado pelo DTLS do WebRTC, ponta a ponta entre cada par.
+- **Código de segurança por pessoa:** SHA-256 das duas impressões digitais
+  DTLS, mostrado como 6 grupos de 5 dígitos ao lado de cada nome. Confiram
+  por outro canal (voz, pessoalmente): se bater, ninguém está no meio daquela
+  ligação. No grupo isto importa mais: quem convida repassa a combinação entre
+  os outros e, se fosse malicioso, poderia se colocar no meio delas; o código
+  de cada par denuncia isso.
+- **Seu IP vai para quem conversa com você** (é uma ligação direta). Com o
+  STUN ligado (padrão, `stun.l.google.com`) o Google vê o seu IP público, mas
+  não o conteúdo; desligado, só funciona na mesma rede ou com IP acessível.
+  Não há servidor TURN, então algumas redes (NAT simétrico, CGNAT) não
+  conseguem se ligar.
+- CSP sem `connect-src` (nenhum `fetch`/WebSocket), sem `eval`, sem estilos ou
+  scripts inline; tudo o que vem de outra pessoa é mostrado como texto.
+- Limites contra quem entra para atrapalhar: tamanho de cada link, mensagem e
+  quadro; descompressão limitada (uma "bomba" de poucos KB que vira MB é
+  recusada); no máximo 24 nomes conhecidos, e nomes anunciados que não se
+  ligam em 30 s somem; apelidos sem caracteres de controle ou bidi.
+- Nada fica guardado: fechar a aba encerra a conversa (só a preferência do
+  STUN fica no `localStorage`).
+
+**Para hospedar:** são arquivos estáticos; sirva `.webmanifest` como
+`application/manifest+json` e, se puder, mande também os cabeçalhos
+`Content-Security-Policy` (o mesmo da página, mais `frame-ancestors 'none'`),
+`Referrer-Policy: no-referrer` e `X-Content-Type-Options: nosniff`.
+Funciona instalada como app (manifesto e ícones, gerados por `icons.py`).
+
+**Testes:** `p2p-e2e.mjs` (roda sozinho com `node p2p-e2e.mjs` depois do
+build, e também dentro do `e2e.mjs`): conversa a dois, grupo de três, quem
+convidou sai e os outros seguem, membro hostil anunciando 40 nomes falsos,
+bomba de descompressão, 200 respostas aleatórias ou adulteradas, link colado
+à mão, convite vencido e convite inválido.
+
 ## Limitações conhecidas
 
 - Sem camada pós-quântica (acima).

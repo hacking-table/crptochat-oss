@@ -7,6 +7,7 @@
 // browser, the downloaded backup imported (a wrong passphrase refused) -> online again
 // with the same key, accepted by the server.
 import { chromium } from "playwright";
+import { p2pChecks } from "./p2p-e2e.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -18,7 +19,8 @@ const DIST = path.join(HERE, "dist");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "crptochat-e2e-"));
 const PY = process.env.PYTHON || "python3";
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
-                ".json": "application/json", ".wasm": "application/wasm" };
+                ".json": "application/json", ".wasm": "application/wasm", ".png": "image/png",
+                ".webmanifest": "application/manifest+json" };
 
 let failures = 0;
 const check = (label, ok, extra = "") => {
@@ -28,7 +30,7 @@ const check = (label, ok, extra = "") => {
 
 // the page, from dist/, on a free port
 const site = http.createServer((req, res) => {
-  const rel = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "") || "index.html";
+  const rel = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "").replace(/(^|\/)$/, "$1index.html");
   const file = path.join(DIST, rel);
   if (!file.startsWith(DIST + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
     res.writeHead(404); res.end(); return;
@@ -251,6 +253,9 @@ try {
   check("sem DecompressionStream: aviso claro", /DecompressionStream/.test(msg) && /16\.4/.test(msg), msg);
   check("sem DecompressionStream: o botão continua desligado", await p.isDisabled("#go"));
   await ctx.close();
+
+  // 4. the serverless page (dist/p2p/): invite, answer, a conversation, a group
+  await p2pChecks({ origin, check });
 } catch (err) {
   check("fluxo completo", false, String(err));
 } finally {

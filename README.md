@@ -1174,6 +1174,17 @@ Tudo vem da biblioteca [`cryptography`](https://cryptography.io); nenhuma cifra 
   sentidos até o usuário aceitar a nova (veja *Verificação de identidade*).
 - **Servidor**: TLS 1.3 com fingerprint fixada no primeiro acesso, como no SSH.
 
+### No navegador, sem servidor
+
+`web/p2p/` é uma página leve (~30 KB, sem dependências) para conversar sem
+servidor nenhum: você cria um convite, manda o link, a outra pessoa devolve um
+link de resposta e a conversa vai direto entre os navegadores, por WebRTC.
+Serve para grupo também (até 12 pessoas, cada um convida o próximo) e mostra
+um código de segurança por pessoa para conferir por outro canal. Não usa o
+protocolo nem as chaves do crptochat: é um canal separado, para quando não
+há servidor. Detalhes, limites e o que fica exposto (o IP vai para quem
+conversa com você) em [`web/README.md`](web/README.md#conversa-sem-servidor-p2p).
+
 ### Sigilo das mensagens diretas (forward secrecy e Double Ratchet)
 
 Tudo o que vai direto de uma pessoa para outra (mensagens, áudio, as chaves
