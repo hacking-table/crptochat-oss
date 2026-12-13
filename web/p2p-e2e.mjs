@@ -34,6 +34,14 @@ export async function p2pChecks({ origin, check }) {
     return p.evaluate((n) => [...document.querySelectorAll("#members li")]
       .find((li) => li.querySelector(".nick").textContent === n).querySelector(".code").textContent.replace(" · código ", ""), nick);
   };
+  // what the pages of the current step show, reported if the step times out
+  let pages = [];
+  const state = (p) => p.evaluate(() => ({
+    status: document.querySelector("#status").textContent,
+    screen: ["start", "invite", "join", "reply", "handoff", "chat"].filter((id) => !document.getElementById(id).hidden),
+    members: [...document.querySelectorAll("#members li")].slice(0, 4).map((li) => li.textContent),
+    log: document.querySelector("#log").textContent.slice(-200),
+  })).catch((e) => String(e));
   try {
     // the page itself: light, installable
     const files = fs.readdirSync(path.join(DIST, "p2p"));
@@ -51,6 +59,7 @@ export async function p2pChecks({ origin, check }) {
     // 1. ana makes an invite
     const a = await page();
     await a.p.goto(origin + "/p2p/");
+    check("p2p: STUN desligado por padrão (o convite não leva o IP público)", !(await a.p.isChecked("#stun")));
     await noStun(a.p);
     await a.p.fill("#nick", "ana");
     await a.p.click("#make");
@@ -164,6 +173,7 @@ export async function p2pChecks({ origin, check }) {
     // not exist. The list stays bounded, and the links to nobody are dropped in
     // time, so the group still has room for real people.
     const host = await page(), evil = await page();
+    pages = [["dona", host.p], ["hostil", evil.p]];
     await host.p.goto(origin + "/p2p/"); await noStun(host.p); await host.p.fill("#nick", "dona"); await host.p.click("#make");
     await host.p.waitForSelector("#invite:not([hidden])", { timeout: 20000 });
     await evil.ctx.addInitScript(() => {
@@ -171,6 +181,8 @@ export async function p2pChecks({ origin, check }) {
       RTCDataChannel.prototype.send = function (data) {
         send.call(this, data);
         if (typeof data === "string" && data.startsWith('{"t":"hi"')) {
+          // text that skips the sender's own cleaning: direction overrides, isolates, invisible marks
+          send.call(this, JSON.stringify({ t: "m", text: "x\u202Eevil\u2066y\u2069\u061C\uFEFF\u2028\u200Bz\u0007" }));
           for (let i = 0; i < 40; i++) // ids below and above any real one: the host must start some links, wait for others
           send.call(this, JSON.stringify({ t: "join", id: (i % 2 ? "-------" : "zzzzzzz") + String(i).padStart(3, "0"), nick: "falso" + i }));
         }
@@ -183,6 +195,11 @@ export async function p2pChecks({ origin, check }) {
     await host.p.waitForFunction(() => document.querySelectorAll("#members li").length > 5, null, { timeout: 10000 });
     const listed = await host.p.evaluate(() => document.querySelectorAll("#members li").length);
     check("p2p: membro hostil não infla a lista sem limite", listed <= 24, `${listed} nomes`);
+    await host.p.waitForFunction(() => document.querySelector("#log").textContent.includes("evil"), null, { timeout: 10000 });
+    const shown = await host.p.textContent("#log");
+    check("p2p: texto recebido sem controle, bidi ou invisíveis", shown.includes("xevilyz") &&
+          !/[\u0000-\u0008\u000b-\u001f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/.test(shown),
+          JSON.stringify(shown.slice(shown.indexOf("x"), shown.indexOf("x") + 20)));
     await host.p.waitForFunction(() => document.querySelectorAll("#members li").length === 1, null, { timeout: 45000 });
     check("p2p: ligações para membros que não existem caem e liberam o lugar", await host.p.isEnabled("#more"));
     for (const x of [host, evil]) await x.ctx.close();
@@ -214,6 +231,29 @@ export async function p2pChecks({ origin, check }) {
           `${refused}/200`);
     await f.ctx.close();
 
+    // 6d. an invite or answer whose SDP carries a second, different DTLS
+    // fingerprint (one the safety code could cover while DTLS uses the other)
+    const twoPrints = (code) => {
+      const obj = JSON.parse(zlib.inflateRawSync(Buffer.from(code, "base64url")).toString());
+      obj.sdp = obj.sdp.replace(/^(a=fingerprint:.*)$/m, "$1\r\na=fingerprint:sha-256 " +
+        Array.from({ length: 32 }, (_, i) => (i * 7 + 1).toString(16).padStart(2, "0")).join(":").toUpperCase());
+      return zlib.deflateRawSync(Buffer.from(JSON.stringify(obj))).toString("base64url");
+    };
+    const g = await page();
+    await g.p.goto(origin + "/p2p/#c=" + twoPrints(valid));
+    await g.p.waitForFunction(() => /convite inválido/.test(document.querySelector("#status").textContent)
+      || !document.querySelector("#join").hidden, null, { timeout: 10000 });
+    check("p2p: convite com dois fingerprints DTLS diferentes é recusado", await g.p.isVisible("#start") && !(await g.p.isVisible("#join")));
+    await g.ctx.close();
+    const h = await page();
+    await h.p.goto(origin + "/p2p/"); await h.p.click("#make");
+    await h.p.waitForSelector("#invite:not([hidden])", { timeout: 20000 });
+    await h.p.fill("#answer-in", twoPrints(reply.split("#r=")[1])); await h.p.click("#answer-go");
+    await h.p.waitForFunction(() => /resposta inválida/.test(document.querySelector("#status").textContent), null, { timeout: 10000 });
+    check("p2p: resposta com dois fingerprints DTLS diferentes é recusada",
+          /outra versão/.test(await h.p.textContent("#status")) && await h.p.isVisible("#invite"));
+    await h.ctx.close();
+
     // 7. an invalid invite in the address: a message, the start screen
     const e = await page();
     await e.p.goto(origin + "/p2p/#c=AAAA");
@@ -221,7 +261,9 @@ export async function p2pChecks({ origin, check }) {
     check("p2p: convite inválido não quebra a página", await e.p.isVisible("#start"));
     await e.ctx.close();
   } catch (err) {
-    check("p2p: fluxo completo", false, String(err));
+    const seen = [];
+    for (const [who, p] of pages) seen.push(`${who}=${JSON.stringify(await state(p))}`);
+    check("p2p: fluxo completo", false, String(err).split("\n")[0] + (seen.length ? " | " + seen.join(" | ") : ""));
   } finally {
     await browser.close();
   }

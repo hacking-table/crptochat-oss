@@ -285,24 +285,33 @@ conversa continua enquanto houver duas pessoas.
 
 - O conteúdo vai cifrado pelo DTLS do WebRTC, ponta a ponta entre cada par.
 - **Código de segurança por pessoa:** SHA-256 das duas impressões digitais
-  DTLS, mostrado como 6 grupos de 5 dígitos ao lado de cada nome. Confiram
+  DTLS, mostrado como 6 grupos de 5 dígitos ao lado de cada nome. Vem dos
+  certificados que o DTLS de fato usou (o da página, e o que o outro lado
+  apresentou na conexão, via `getRemoteCertificates()`), não do que o SDP
+  declara; onde o navegador não mostra o certificado remoto, vem do SDP. Um
+  SDP com dois fingerprints diferentes é recusado. Confiram
   por outro canal (voz, pessoalmente): se bater, ninguém está no meio daquela
   ligação. No grupo isto importa mais: quem convida repassa a combinação entre
   os outros e, se fosse malicioso, poderia se colocar no meio delas; o código
   de cada par denuncia isso.
-- **Seu IP vai para quem conversa com você** (é uma ligação direta). Com o
-  STUN ligado (padrão, `stun.l.google.com`) o Google vê o seu IP público, mas
-  não o conteúdo; desligado, só funciona na mesma rede ou com IP acessível.
-  Não há servidor TURN, então algumas redes (NAT simétrico, CGNAT) não
-  conseguem se ligar.
+- **Seu IP vai para quem conversa com você** (é uma ligação direta). O STUN
+  (`stun.l.google.com`) vem **desligado**: assim só funciona na mesma rede (ou
+  com IP acessível), e os links levam só endereços locais. Ligado, funciona
+  pela internet, mas **o seu IP público vai dentro do link do convite e da
+  resposta**, e qualquer um que vir o link o vê, não só quem foi convidado; o
+  Google também vê o seu IP (não o conteúdo). Não há servidor TURN, então
+  algumas redes (NAT simétrico, CGNAT) não conseguem se ligar.
 - CSP sem `connect-src` (nenhum `fetch`/WebSocket), sem `eval`, sem estilos ou
   scripts inline; tudo o que vem de outra pessoa é mostrado como texto.
 - Limites contra quem entra para atrapalhar: tamanho de cada link, mensagem e
   quadro; descompressão limitada (uma "bomba" de poucos KB que vira MB é
   recusada); no máximo 24 nomes conhecidos, e nomes anunciados que não se
-  ligam em 30 s somem; apelidos sem caracteres de controle ou bidi.
-- Nada fica guardado: fechar a aba encerra a conversa (só a preferência do
-  STUN fica no `localStorage`).
+  ligam em 30 s somem; apelidos e mensagens recebidos sem caracteres de
+  controle, de direção (bidi), isolamento, separadores de linha Unicode ou
+  invisíveis.
+- Nenhuma mensagem fica guardada: fechar a aba encerra a conversa. No
+  `localStorage` do site ficam só `p2p.nick` (o último apelido usado) e
+  `p2p.stun` (a escolha do STUN).
 
 **Para hospedar:** são arquivos estáticos; sirva `.webmanifest` como
 `application/manifest+json` e, se puder, mande também os cabeçalhos

@@ -82,12 +82,26 @@ async function unpack(text) {
   return { ...obj, nick: cleanNick(obj.nick) || "anônimo" };
 }
 
-const validSdp = (sdp) => typeof sdp === "string" && sdp.length > 0 && sdp.length <= MAX_SDP;
+// The DTLS certificate fingerprints an SDP announces. Browsers repeat the same
+// one per media section; two different ones would let a tampered invite add a
+// fingerprint the safety code covers while DTLS uses another, so they are refused.
+const FINGERPRINT_RE = /^a=fingerprint:(\S+) ([0-9A-Fa-f:]+)\s*$/gm;
+function sdpFingerprint(sdp) {
+  const found = new Set([...sdp.matchAll(FINGERPRINT_RE)].map((m) => `${m[1]} ${m[2]}`.toUpperCase()));
+  return found.size === 1 ? [...found][0] : null;
+}
 
-// a name from another browser: no control or direction characters, short
+const validSdp = (sdp) => typeof sdp === "string" && sdp.length > 0 && sdp.length <= MAX_SDP && !!sdpFingerprint(sdp);
+
+// Text from another browser: no control characters, no direction overrides or
+// isolates (which can make a line read as something else), no invisible
+// characters. Nicks lose line breaks and tabs too.
+const INVISIBLE = /[\u007f-\u009f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const cleanText = (value) => value.replace(/[\u0000-\u0008\u000b-\u001f]/g, "").replace(INVISIBLE, "");
+
 function cleanNick(value) {
   return typeof value === "string"
-    ? value.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "").trim().slice(0, NICK_MAX)
+    ? cleanText(value).replace(/[\t\n]/g, "").trim().slice(0, NICK_MAX)
     : "";
 }
 
@@ -118,13 +132,33 @@ function gathered(pc, ms = 5000) {
 }
 
 // The safety code of a link: a hash of both DTLS certificate fingerprints, in a
-// fixed order, so both ends compute the same digits only when each one talks to the other.
+// fixed order, so both ends compute the same digits only when each one talks to
+// the other. Taken from the certificates DTLS actually used where the browser
+// shows them (our own certificate, and the one the other end presented on the
+// wire), not from what an SDP claims; otherwise from the SDPs, which validSdp
+// already limited to a single fingerprint each.
+const hexFp = (bytes) => "SHA-256 " + [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join(":").toUpperCase();
+
+function localFingerprint(pc) {
+  const cert = (pc.getConfiguration().certificates || [])[0];     // the one this link was made with
+  const own = cert && cert.getFingerprints().find((f) => f.algorithm.toLowerCase() === "sha-256");
+  return own ? `SHA-256 ${own.value.toUpperCase()}` : sdpFingerprint(pc.currentLocalDescription.sdp);
+}
+
+async function remoteFingerprint(pc) {
+  const claimed = sdpFingerprint(pc.currentRemoteDescription.sdp);
+  const transport = pc.sctp && pc.sctp.transport;
+  const certs = transport && typeof transport.getRemoteCertificates === "function" ? transport.getRemoteCertificates() : [];
+  if (!certs || !certs.length) return claimed;
+  const real = hexFp(await crypto.subtle.digest("SHA-256", certs[0]));
+  if (claimed && claimed.startsWith("SHA-256 ") && claimed !== real) throw new Error("certificado DTLS diferente do anunciado");
+  return real;
+}
+
 async function safetyCode(pc) {
-  const fps = [pc.currentLocalDescription.sdp, pc.currentRemoteDescription.sdp].map((sdp) => {
-    const m = sdp.match(/^a=fingerprint:(\S+ [0-9A-Fa-f:]+)\s*$/m);
-    if (!m) throw new Error("sem fingerprint DTLS");
-    return m[1].toUpperCase();
-  }).sort();
+  const fps = [localFingerprint(pc), await remoteFingerprint(pc)];
+  if (fps.some((f) => !f)) throw new Error("sem fingerprint DTLS");
+  fps.sort();
   const data = new TextEncoder().encode("crptochat p2p v1\0" + fps.join("\n"));
   const hash = new DataView(await crypto.subtle.digest("SHA-256", data));
   const groups = [];
@@ -140,8 +174,10 @@ const known = new Map();      // member id -> nick: everyone heard of, linked or
 const invites = new Map();    // invite id -> { pc, dc }: invites waiting for an answer
 let chatOpen = false;
 
+let myCert = null;             // our DTLS certificate, the same on every link of this page
+
 function newPeer() {
-  return new RTCPeerConnection({ iceServers: iceServers() });
+  return new RTCPeerConnection({ iceServers: iceServers(), ...(myCert ? { certificates: [myCert] } : {}) });
 }
 
 function line(cls, who, text) {
@@ -241,7 +277,7 @@ async function receive(id, l, data) {
   } else if (!l.open) {
     return;                                       // nothing before the hello
   } else if (msg.t === "m" && typeof msg.text === "string") {
-    line("them", l.nick, msg.text.slice(0, MAX_TEXT));
+    line("them", l.nick, cleanText(msg.text.slice(0, MAX_TEXT)));
   } else if (msg.t === "join") {
     meet(msg, id);
     render();
@@ -313,7 +349,7 @@ function enterChat() {
 
 $("send").addEventListener("submit", (ev) => {
   ev.preventDefault();
-  const text = $("text").value.slice(0, MAX_TEXT);
+  const text = cleanText($("text").value.slice(0, MAX_TEXT));
   if (!text.trim() || !openLinks().length) return;
   for (const [, l] of openLinks()) sendTo(l, { t: "m", text });
   line("me", me.nick || "você", text);
@@ -469,8 +505,9 @@ function missing() {
     .filter((k) => !(k in window)).concat(window.isSecureContext && crypto.subtle ? [] : ["contexto seguro (https)"]);
 }
 
-function start() {
-  $("stun").checked = remember("p2p.stun") !== "0";
+async function start() {
+  // off unless chosen: with STUN the invite carries your public IP address
+  $("stun").checked = remember("p2p.stun") === "1";
   $("stun").addEventListener("change", () => remember("p2p.stun", $("stun").checked ? "1" : "0"));
   $("nick").value = $("join-nick").value = remember("p2p.nick") || "";
   const lack = missing();
@@ -478,6 +515,9 @@ function start() {
     status(`este navegador não tem ${lack.join(", ")}: atualize o navegador (Safari 16.4+, Chrome/Edge 80+, Firefox 113+).`, "err");
     return;
   }
+  try {
+    myCert = await RTCPeerConnection.generateCertificate({ name: "ECDSA", namedCurve: "P-256" });
+  } catch { myCert = null; }                     // the browser makes one per link instead
   const params = new URLSearchParams(location.hash.slice(1));
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);   // not kept in the bar
   const invite = params.get("c"), answer = params.get("r");

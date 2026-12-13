@@ -99,11 +99,15 @@
       repassou os dados dessas ligações e, em tese, poderia se pôr no meio delas: o código de segurança de
       cada pessoa mostra se isso aconteceu. Uma mensagem só chega a quem tem ligação direta com quem a
       mandou; quem estiver "sem ligação direta" na lista não a recebe.</p>
-    <label class="row"><input id="stun" type="checkbox" checked> usar um servidor STUN público
+    <label class="row"><input id="stun" type="checkbox"> usar um servidor STUN público
       (stun.l.google.com) para descobrir o endereço externo</label>
-    <p class="hint">Sem ele, só funciona na mesma rede. O STUN só responde qual é o seu endereço; ele não
-      vê a conversa, mas vê que você usou. Em algumas redes de celular a conexão direta não passa nem com
-      ele.</p>
+    <p class="hint">Desligado (padrão), só funciona entre aparelhos na mesma rede. Ligado, funciona pela
+      internet, mas <strong>o seu IP público vai dentro do link do convite e da resposta</strong>: qualquer
+      pessoa que vir o link vê o seu IP, não só quem você convidou. O STUN só responde qual é o seu
+      endereço; ele não vê a conversa, mas vê que você usou. Em algumas redes de celular a conexão direta
+      não passa nem com ele.</p>
+    <p class="hint">Este navegador guarda só o seu apelido e essa escolha do STUN (no armazenamento local
+      do site); nenhuma mensagem é gravada.</p>
   </details>
 </main>
 <script type="module" src="p2p.js"></script>

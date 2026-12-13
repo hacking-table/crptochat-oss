@@ -1183,7 +1183,8 @@ Serve para grupo também (até 12 pessoas, cada um convida o próximo) e mostra
 um código de segurança por pessoa para conferir por outro canal. Não usa o
 protocolo nem as chaves do crptochat: é um canal separado, para quando não
 há servidor. Detalhes, limites e o que fica exposto (o IP vai para quem
-conversa com você) em [`web/README.md`](web/README.md#conversa-sem-servidor-p2p).
+conversa com você; com o STUN, que vem desligado, o IP público vai dentro do
+link) em [`web/README.md`](web/README.md#conversa-sem-servidor-p2p).
 
 ### Sigilo das mensagens diretas (forward secrecy e Double Ratchet)
 
