@@ -1,0 +1,32 @@
+# Dependabot: weekly update PRs for the pinned dependencies (OpenSSF Scorecard
+# "Dependency-Update-Tool"). Every PR still goes through CI and maintainer review.
+version: 2
+updates:
+  # GitHub Actions pinned by commit SHA in .github/workflows
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Python: pyproject.toml ranges and the hash-locked files in requirements/
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /requirements
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      python:
+        patterns: ["*"]
+
+  # server image base (Dockerfile, pinned by digest)
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
