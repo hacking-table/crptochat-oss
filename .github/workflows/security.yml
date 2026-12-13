@@ -1,6 +1,6 @@
 # Security checks: static analysis, dependencies, secrets, the server image and
-# protocol fuzzing. Runs on every push / PR and weekly (new CVEs appear even
-# when the code does not change).
+# fuzzing (tests/test_fuzz.py and the Atheris harness in fuzz/). Runs on every
+# push / PR and weekly (new CVEs appear even when the code does not change).
 name: security
 
 on:
@@ -94,3 +94,30 @@ jobs:
         env:
           CRPTOCHAT_FUZZ_SCALE: "10"
         run: pytest -q tests/test_fuzz.py
+
+  atheris:
+    name: Fuzzing guiado por cobertura (Atheris)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install -q --require-hashes -r requirements/ci.txt
+          pip install -q --require-hashes -r requirements/fuzz.txt
+          pip install -q --no-deps -e .
+      - name: Parsers de rede e de update (5 minutos, a partir de fuzz/corpus)
+        run: |
+          mkdir -p "$RUNNER_TEMP/fuzz/corpus"
+          cp fuzz/corpus/* "$RUNNER_TEMP/fuzz/corpus/"
+          cd "$RUNNER_TEMP/fuzz"
+          python "$GITHUB_WORKSPACE/fuzz/fuzz_parsers.py" corpus -max_total_time=300 -print_final_stats=1
+      - name: Guardar a entrada que quebrou
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: atheris-crash
+          path: ${{ runner.temp }}/fuzz/crash-*
+          if-no-files-found: ignore
