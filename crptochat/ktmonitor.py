@@ -46,6 +46,8 @@ GOSSIP_EVERY = 3600       # seconds between two heads sent to the same contact o
 GOSSIP_CHECK_EVERY = 60   # seconds between two checks of heads received from the same person
 WITNESS_MAX_AGE = 86400   # a cosignature older than this (seconds) no longer counts toward the quorum
 MAX_WITNESSES = 16
+SAVE_DELAY = 2.0          # seconds a newly learned VRF index may wait before key_log.json is written
+MAX_PROVEN = 4096         # VRF proofs remembered as already checked
 
 
 class KeyLog:
@@ -57,6 +59,8 @@ class KeyLog:
         self._gossiped: dict[str, tuple[int, float]] = {}   # target -> (size sent, when)
         self._heard: dict[str, float] = {}                  # who sent a head -> when it was checked
         self._other_keys: set[bytes] = set()                 # other log keys people said they see
+        self._proven: dict[tuple[bytes, str, str], bytes] = {}   # (VRF key, nick, proof) -> index, checked
+        self._save_handle: asyncio.TimerHandle | None = None
         self._load()
 
     # ------------------------------------------------------------ state
@@ -76,17 +80,53 @@ class KeyLog:
             self.quorum = max(1, int(s.get("quorum", 1)))
             self.vrf_key = b64d(s["vrf_key"], 32) if s.get("vrf_key") else None
             self.names = {str(n): b64d(i, kt.INDEX_LEN) for n, i in dict(s.get("names", {})).items()}
+            self._written = s
         except MALFORMED:
             # a damaged local file: start over (the server is checked again from scratch)
             self.key, self.head, self.pos, self.frontier, self.index = None, None, 0, [], {}
             self.broken, self.evidence = None, []
             self.witnesses, self.quorum = [], 1
             self.vrf_key, self.names = None, {}
+            self._written = None
         self.witnessed: list[dict] = []     # valid, fresh cosignatures of the configured witnesses
         self._told_unwitnessed = False
 
     def _save(self) -> None:
-        self.client.store.save_kt_state({
+        """Write the state now, unless the file already has exactly this state.
+        Everything that is evidence (heads, the read position, alerts, the
+        broken flag) goes through here as soon as it changes."""
+        self._cancel_save()
+        state = self._state()
+        if state == self._written:
+            return
+        self.client.store.save_kt_state(state)
+        self._written = state
+
+    def _save_soon(self) -> None:
+        """Write within SAVE_DELAY seconds: for VRF indexes just learned, which a
+        burst of contacts brings by the dozen. Losing them in a crash costs only
+        checking their proofs again; they carry no evidence."""
+        if self._save_handle is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._save()
+            return
+        self._save_handle = loop.call_later(SAVE_DELAY, self.flush)
+
+    def flush(self) -> None:
+        """Write what is waiting (on close, or when SAVE_DELAY is up)."""
+        self._save_handle = None
+        self._save()
+
+    def _cancel_save(self) -> None:
+        if self._save_handle is not None:
+            self._save_handle.cancel()
+            self._save_handle = None
+
+    def _state(self) -> dict:
+        return {
             "key": b64e(self.key) if self.key else None,
             "head": self._dump_head(self.head) if self.head else None,
             "pos": self.pos,
@@ -98,7 +138,7 @@ class KeyLog:
             "vrf_key": b64e(self.vrf_key) if self.vrf_key else None,
             "names": {n: b64e(i) for n, i in self.names.items()},
             "quorum": self.quorum,
-        })
+        }
 
     async def reset(self) -> None:
         """Forget everything about this server's log (after a legitimate reset
@@ -106,7 +146,9 @@ class KeyLog:
         user are kept."""
         async with self._lock:          # never in the middle of a read of the log
             witnesses, quorum = self.witnesses, self.quorum
+            self._cancel_save()
             self.client.store.save_kt_state(None)
+            self._proven.clear()
             self._load()
             if witnesses:
                 self.witnesses, self.quorum = witnesses, quorum
@@ -294,16 +336,29 @@ class KeyLog:
         if self.vrf_key is None or not isinstance(proof, str):
             return False
         nick = nick.lower()
-        try:
-            output = vrf.verify(self.vrf_key, kt.vrf_alpha(nick), b64d(proof, vrf.PROOF_LEN))
-        except MALFORMED:
-            return False
-        if output is None:
-            return False
-        if self.names.get(nick) != kt.vrf_index(output):
-            self.names[nick] = kt.vrf_index(output)
+        seen = (self.vrf_key, nick, proof)
+        index = self._proven.get(seen)
+        if index is None:
+            # the same proof for the same nick and key always gives the same answer:
+            # checked once per run, however many times whois or a recheck brings it
+            try:
+                output = vrf.verify(self.vrf_key, kt.vrf_alpha(nick), b64d(proof, vrf.PROOF_LEN))
+            except MALFORMED:
+                return False
+            if output is None:
+                return False
+            index = kt.vrf_index(output)
+            if len(self._proven) >= MAX_PROVEN:
+                self._proven.clear()
+            self._proven[seen] = index
+        if self.names.get(nick) != index:
+            self.names[nick] = index
+            alerts = len(self._said)
             self._cross_check(nick)
-            self._save()
+            if len(self._said) != alerts:
+                self._save()             # it raised an alert with evidence: on disk right away
+            else:
+                self._save_soon()
         return True
 
     def learn_from(self, nick: str, proof) -> None:
