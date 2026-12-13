@@ -1,0 +1,2 @@
+# PyInstaller for the client binaries in release-client.yml (with pyproject.toml)
+pyinstaller

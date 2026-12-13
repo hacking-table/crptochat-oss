@@ -113,8 +113,10 @@ jobs:
             echo "UPDATE_SOURCE = \"${CLIENT_UPDATE_SOURCE}\""
             echo "PUBKEY = \"${{ needs.prepare.outputs.pubkey }}\""
           } > crptochat/_build.py
-          python -m pip install -U pip
-          pip install . pyinstaller
+          # every package hash-locked (requirements/release.txt), then the
+          # project itself without resolving anything else
+          pip install --require-hashes -r requirements/release.txt
+          pip install --no-deps .
           pyinstaller --noconfirm --clean packaging/crptochat.spec
           mkdir -p out
           if [ -f dist/crptochat.exe ]; then
@@ -209,7 +211,7 @@ jobs:
               exit 1
             fi
           done
-          pip install -q "cryptography>=42"
+          pip install -q --require-hashes -r requirements/sign.txt
           VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' crptochat/__init__.py)"
           # version and build time live inside the signed file, so an old
           # release cannot be passed off as new (binaries also refuse older builds)
