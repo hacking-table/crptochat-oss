@@ -1429,6 +1429,7 @@ O workflow `.github/workflows/security.yml` roda a cada push e PR, e toda semana
 | **gitleaks** | todo o histórico do git | segredo encontrado (saída mascarada) |
 | **Trivy** | a imagem Docker do servidor | CVE HIGH/CRITICAL com correção disponível |
 | **Fuzzing** | `tests/test_fuzz.py` com 10x as rodadas da suíte normal | qualquer exceção inesperada |
+| **Fuzzing guiado por cobertura** | Atheris (libFuzzer) por 5 min em `fuzz/fuzz_parsers.py`: frames, manifesto de update, padding, base64, durações, blobs cifrados | exceção fora da documentada, ou valor aceito que não sobrevive à ida e volta pelo encoder |
 
 O workflow `.github/workflows/scorecard.yml` roda o [OpenSSF Scorecard](https://scorecard.dev) a cada push na `main` e toda semana: confere a cadeia de suprimentos (ações fixadas por hash, permissões dos tokens, proteção de branch, releases assinadas, fuzzing, SAST). O resultado vai para a aba **Security** e para o selo no topo deste README.
 

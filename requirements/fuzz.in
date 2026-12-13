@@ -1,0 +1,2 @@
+# coverage-guided fuzzing (fuzz/fuzz_parsers.py, security.yml); Linux x86_64 wheels only
+atheris

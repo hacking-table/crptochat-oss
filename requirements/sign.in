@@ -1,0 +1,2 @@
+# signing the RELEASE manifest in release-client.yml (publish job)
+cryptography>=42
