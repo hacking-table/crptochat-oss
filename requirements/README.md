@@ -30,7 +30,10 @@ uv pip compile --universal --python-version 3.12 --generate-hashes pyproject.tom
 macOS and Windows runners. Dependabot proposes version bumps weekly.
 
 Exceptions to the command above: `release.txt` lists `pyproject.toml` and
-`release.in` as inputs, and `fuzz.txt` is compiled for the CI runner only
+`release.in` as inputs with `-c requirements/ci.txt`, so the binaries ship the
+exact versions CI tested (regenerate it after `ci.txt`); the release build
+installs the project with `--no-build-isolation`, using the hash-locked
+setuptools from this file instead of an unhashed download; and `fuzz.txt` is compiled for the CI runner only
 (`--python-platform x86_64-manylinux_2_28` instead of `--universal`), because
 Atheris publishes Linux x86_64 wheels only. The exact command is at the top of
 each file.

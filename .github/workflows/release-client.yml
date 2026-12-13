@@ -113,10 +113,11 @@ jobs:
             echo "UPDATE_SOURCE = \"${CLIENT_UPDATE_SOURCE}\""
             echo "PUBKEY = \"${{ needs.prepare.outputs.pubkey }}\""
           } > crptochat/_build.py
-          # every package hash-locked (requirements/release.txt), then the
-          # project itself without resolving anything else
+          # every package hash-locked (requirements/release.txt), setuptools
+          # (the build backend) included; then the project itself, built with
+          # that setuptools instead of an isolated, unhashed download
           pip install --require-hashes -r requirements/release.txt
-          pip install --no-deps .
+          pip install --no-deps --no-build-isolation .
           pyinstaller --noconfirm --clean packaging/crptochat.spec
           mkdir -p out
           if [ -f dist/crptochat.exe ]; then
