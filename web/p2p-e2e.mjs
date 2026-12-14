@@ -6,7 +6,7 @@
 // No STUN in the test: the two browsers are on this machine and connect over
 // their host candidates. Chromium normally hides local addresses behind mDNS
 // names, which do not resolve in CI containers; that is turned off here only.
-import { chromium } from "playwright";
+import { chromium, devices } from "playwright";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -55,6 +55,25 @@ export async function p2pChecks({ origin, check }) {
       return png.readUInt32BE(16) === w && png.readUInt32BE(20) === h;
     });
     check("p2p: manifesto do app com ícones do tamanho declarado", manifest.display === "standalone" && iconsOk);
+
+    // on a phone: no sideways scrolling, every control at least 44px tall (a
+    // finger, not a mouse), the settings included
+    const phone = await browser.newContext({ ...devices["Pixel 7"] });
+    const m = await phone.newPage();
+    await m.goto(origin + "/p2p/");
+    await m.tap(".settings summary");
+    const touch = await m.evaluate(() => ({
+      wide: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      small: [...document.querySelectorAll("button, input:not([type=checkbox]), textarea, summary, label.row")]
+        .filter((el) => el.offsetParent)
+        .map((el) => [el.id || el.textContent.trim().slice(0, 24), Math.round(el.getBoundingClientRect().height)])
+        .filter(([, h]) => h < 44),
+      sub: document.querySelector(".sub").textContent,
+    }));
+    check("p2p: no celular, nada rola para o lado e todo controle tem 44px+ de altura",
+          !touch.wide && touch.small.length === 0, JSON.stringify(touch.small));
+    check("p2p: a página não diz que é só para dois", !/dois navegadores/.test(touch.sub), touch.sub);
+    await phone.close();
 
     // 1. ana makes an invite
     const a = await page();
