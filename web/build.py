@@ -12,6 +12,9 @@ web/py/crptoweb) and py/later.zip (Pygments, fetched once the chat is open).
 Every zip is deterministic (fixed dates and order, hash-based .pyc), so the
 same commit builds the same bytes. dist/SHA256SUMS lists every file, for
 comparing what a host serves with what was built.
+
+dist/p2p/ is a separate, light page (a few KB of plain JavaScript, no Python):
+a conversation straight between two browsers, by invite, with no chat server.
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ import shutil
 import subprocess
 import sys
 import zipfile
+
+import icons
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -106,6 +111,10 @@ def main() -> int:
         text = fh.read()
     with open(os.path.join(DIST, "sw.js"), "w", encoding="utf-8") as fh:
         fh.write(text.replace('"__BUILD__"', json.dumps(build_id)).replace("__FILES__", json.dumps(files)))
+    # the serverless page (p2p/): plain files, no Python and nothing from b/<build>/
+    p2p = os.path.join(DIST, "p2p")
+    shutil.copytree(os.path.join(HERE, "p2p"), p2p, ignore=shutil.ignore_patterns("*.mjs"))
+    icons.write(p2p)
     sums = []
     for base, _dirs, files in os.walk(DIST):
         for name in files:

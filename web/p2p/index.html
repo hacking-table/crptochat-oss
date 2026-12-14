@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0b12">
+<title>crptochat p2p</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1><span class="m">▓▒░</span> CRPTOCHAT <span class="m">░▒▓</span></h1>
+  <p class="sub">conversa direta entre dois navegadores, sem servidor de chat</p>
+
+  <!-- 1. no invite in the address: make one -->
+  <section id="start" class="panel" hidden>
+    <label>seu nome na conversa <input id="nick" maxlength="20" autocomplete="nickname" spellcheck="false"></label>
+    <button type="button" id="make">criar convite</button>
+    <p class="hint">O convite é um link. Mande para a outra pessoa por onde quiser; ela abre, e devolve um
+      link de resposta. A conversa vai direto de um navegador ao outro.</p>
+  </section>
+
+  <!-- 2. the invite is ready: share it, wait for the answer -->
+  <section id="invite" class="panel" hidden>
+    <h2>convite pronto</h2>
+    <p class="hint">Mande este link para a outra pessoa. <b>Deixe esta página aberta</b>: o convite vale
+      só enquanto ela estiver aberta.</p>
+    <textarea id="invite-link" rows="4" readonly spellcheck="false"></textarea>
+    <div class="buttons"><button type="button" id="invite-copy">copiar</button>
+      <button type="button" id="invite-share" hidden>compartilhar</button></div>
+    <label>resposta da outra pessoa (o link ou o código que ela mandou)
+      <textarea id="answer-in" rows="3" spellcheck="false" placeholder="cole aqui"></textarea></label>
+    <button type="button" id="answer-go">conectar</button>
+    <p class="hint">Se você abrir o link de resposta neste mesmo navegador, ele é entregue a esta aba sozinho.</p>
+  </section>
+
+  <!-- 3. someone sent an invite: accept it and send the answer back -->
+  <section id="join" class="panel" hidden>
+    <h2>convite de <span id="join-from"></span></h2>
+    <p class="hint">Só aceite convites de quem você conhece: o nome acima foi escrito por quem criou o convite.</p>
+    <label>seu nome na conversa <input id="join-nick" maxlength="20" autocomplete="nickname" spellcheck="false"></label>
+    <button type="button" id="join-go">aceitar</button>
+  </section>
+
+  <section id="reply" class="panel" hidden>
+    <h2>agora devolva a resposta</h2>
+    <p class="hint">Mande este link de volta para quem te convidou, pelo mesmo caminho. A conversa abre
+      sozinha quando ele for usado. Deixe esta página aberta.</p>
+    <textarea id="reply-link" rows="4" readonly spellcheck="false"></textarea>
+    <div class="buttons"><button type="button" id="reply-copy">copiar</button>
+      <button type="button" id="reply-share" hidden>compartilhar</button></div>
+  </section>
+
+  <!-- an answer link opened in a new tab: handed to the tab that made the invite -->
+  <section id="handoff" class="panel" hidden>
+    <h2 id="handoff-title">entregando a resposta…</h2>
+    <p id="handoff-text" class="hint"></p>
+  </section>
+
+  <!-- 4. the conversation -->
+  <section id="chat" hidden>
+    <p id="peer" class="peer"></p>
+    <ul id="members"></ul>
+    <p class="hint">Cada pessoa tem um código de segurança com você. Confira com ela por voz ou pessoalmente:
+      o mesmo código aparece na tela dela ao lado do seu nome. Se for diferente, alguém trocou um convite
+      no caminho: feche a página.</p>
+    <div id="log" role="log" aria-live="polite"></div>
+    <form id="send" action="#"><input id="text" maxlength="4000" autocomplete="off" placeholder="mensagem"
+                                      aria-label="mensagem"><button type="submit">enviar</button></form>
+    <button type="button" id="more" class="ghost">convidar mais alguém</button>
+    <section id="more-panel" class="panel" hidden>
+      <h2>convite para mais uma pessoa</h2>
+      <p class="hint">Cada convite serve para uma pessoa. Quem entrar se liga direto a todos do grupo.</p>
+      <textarea id="more-link" rows="4" readonly spellcheck="false"></textarea>
+      <div class="buttons"><button type="button" id="more-copy">copiar</button>
+        <button type="button" id="more-share" hidden>compartilhar</button></div>
+      <label>resposta dessa pessoa <textarea id="more-answer" rows="3" spellcheck="false" placeholder="cole aqui"></textarea></label>
+      <button type="button" id="more-go">conectar</button>
+    </section>
+  </section>
+
+  <p id="status" class="hint" role="status"></p>
+
+  <details class="settings">
+    <summary>como funciona e ajustes</summary>
+    <p class="hint">A página não tem servidor de chat: o convite e a resposta carregam os dados para os dois
+      navegadores se encontrarem, e a conversa vai direto entre eles por WebRTC, cifrada (DTLS). Nada fica
+      gravado. Fechar a página encerra a conversa.</p>
+    <p class="hint">A outra pessoa fica sabendo do seu endereço IP, como numa chamada de vídeo. Quem estiver
+      no caminho do convite e trocá-lo consegue ficar no meio: por isso o código de segurança.</p>
+    <p class="hint">Em grupo, cada um se liga direto a cada um (até 12 pessoas). Quem te apresentou ao grupo
+      repassou os dados dessas ligações e, em tese, poderia se pôr no meio delas: o código de segurança de
+      cada pessoa mostra se isso aconteceu. Uma mensagem só chega a quem tem ligação direta com quem a
+      mandou; quem estiver "sem ligação direta" na lista não a recebe.</p>
+    <label class="row"><input id="stun" type="checkbox"> usar um servidor STUN público
+      (stun.l.google.com) para descobrir o endereço externo</label>
+    <p class="hint">Desligado (padrão), só funciona entre aparelhos na mesma rede. Ligado, funciona pela
+      internet, mas <strong>o seu IP público vai dentro do link do convite e da resposta</strong>: qualquer
+      pessoa que vir o link vê o seu IP, não só quem você convidou. O STUN só responde qual é o seu
+      endereço; ele não vê a conversa, mas vê que você usou. Em algumas redes de celular a conexão direta
+      não passa nem com ele.</p>
+    <p class="hint">Este navegador guarda só o seu apelido e essa escolha do STUN (no armazenamento local
+      do site); nenhuma mensagem é gravada.</p>
+  </details>
+</main>
+<script type="module" src="p2p.js"></script>
+</body>
+</html>
