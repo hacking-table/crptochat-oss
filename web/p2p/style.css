@@ -23,7 +23,7 @@ textarea { font-size: 12px; resize: vertical; word-break: break-all; }
 input:focus, textarea:focus { outline: none; border-color: var(--cyan); }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 button { font: 700 13px/1.2 var(--mono); color: #04121a; background: var(--cyan-deep); border: 1px solid var(--cyan);
-  border-radius: var(--r-sm); padding: 12px 14px; cursor: pointer; }
+  border-radius: var(--r-sm); padding: 12px 14px; cursor: pointer; min-height: 44px; }
 button:disabled { opacity: .45; cursor: wait; }
 .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .buttons button { flex: 1 1 auto; }
@@ -40,7 +40,8 @@ button:disabled { opacity: .45; cursor: wait; }
 #log .sys { color: var(--dim); font-style: italic; }
 #send { display: flex; gap: 8px; }
 #send input { flex: 1; }
-.settings summary { cursor: pointer; color: var(--dim); font-size: 12.5px; }
+/* touch targets: at least 44px tall, so a finger finds them on a phone */
+.settings summary { cursor: pointer; color: var(--dim); font-size: 12.5px; padding: 13px 0; }
 .settings { display: grid; gap: 8px; }
 .settings[open] > :not(summary) { margin-top: 8px; }
 #members { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 13px; }
