@@ -114,10 +114,12 @@ jobs:
             echo "PUBKEY = \"${{ needs.prepare.outputs.pubkey }}\""
           } > crptochat/_build.py
           # every package hash-locked (requirements/release.txt), setuptools
-          # (the build backend) included; then the project itself, built with
-          # that setuptools instead of an isolated, unhashed download
+          # (the build backend) included; then the project itself: a wheel
+          # built with that setuptools (no isolated, unhashed download), and
+          # installed from the local file, with nothing else resolved
           pip install --require-hashes -r requirements/release.txt
-          pip install --no-deps --no-build-isolation .
+          pip wheel --no-deps --no-build-isolation -w wheelhouse .
+          pip install --no-deps wheelhouse/*.whl
           pyinstaller --noconfirm --clean packaging/crptochat.spec
           mkdir -p out
           if [ -f dist/crptochat.exe ]; then
