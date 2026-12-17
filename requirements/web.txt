@@ -170,9 +170,9 @@ cryptography==51.0.1 \
     --hash=sha256:f9c18c710877eb0207015c39cc5bb13d923072e3410fa21c0f8dbccd78ca4ef7 \
     --hash=sha256:fe98363c62de07fa9ac1644432df4981eeefede15d14284b75dd365493b0a4dd
     # via crptochat (pyproject.toml)
-linkify-it-py==2.2.0 \
-    --hash=sha256:3adc40eb5af300b2605fcfdb968c24e1d780a90f1f2221af7c15e5111e94d443 \
-    --hash=sha256:907acd2d17ac1fbb9ddb62c8957ccbd6158cac602231a15c3b0cd1e215f03cee
+linkify-it-py==2.2.1 \
+    --hash=sha256:76dbb86d1bc02155169817394dd69a10ea62629f60be8b95070b706c6f36173e \
+    --hash=sha256:ad74eb256c2a9512b08a6996607ab18f572a77b0b1b8ca89a39325be6d2a7be7
     # via markdown-it-py
 markdown-it-py==4.3.0 \
     --hash=sha256:7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa \
@@ -189,9 +189,9 @@ mdurl==0.1.2 \
     --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8 \
     --hash=sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba
     # via markdown-it-py
-platformdirs==4.14.10 \
-    --hash=sha256:07e98f10d92bf06a67da3ed7c0ddaf972b44d2325294e42e63bf7ac56eb98207 \
-    --hash=sha256:4c3da89ceb5c706064290a7c1e38bda618f8efeeecb10b738312a35ed6d9e2f0
+platformdirs==4.15.0 \
+    --hash=sha256:163c3011ee2daaa9d328c98cbab692058fc4e2e1a87493ce6297cb799624cfd7 \
+    --hash=sha256:9eec30ef2018b9ce6c5644a64c9d87b3dbc2329dd759747bc61e5683238971c4
     # via textual
 pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy' \
     --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e \
