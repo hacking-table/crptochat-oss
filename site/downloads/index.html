@@ -361,6 +361,7 @@
       <li><a href="#verificar">verificar</a></li>
       <li><a href="#conectar">conectar</a></li>
       <li><a href="#web">web</a></li>
+      <li><a href="#sem-servidor">sem servidor</a></li>
       <li><a href="#novidades">novidades</a></li>
       <li><a href="#laboratorio">o que o servidor vê</a></li>
       <li><a href="#comandos">comandos</a></li>
@@ -383,6 +384,7 @@
     <div class="cta">
       <a class="btn" id="cta" href="#baixar">▼ baixar o cliente <small id="cta-os"></small></a>
       <a class="btn ghost" href="/web/">▶ usar no navegador</a>
+      <a class="btn ghost" href="/web/p2p/">⇄ conversar sem servidor</a>
       <a class="btn ghost" href="#verificar">⛨ conferir a assinatura</a>
     </div>
   </div>
@@ -603,6 +605,32 @@ if ($atual -eq $esperado) { "OK" } else { "NÃO CONFERE: não execute" }</code><
          assinatura conferida e o <code>--pin</code>.</p>
     </article>
   </div>
+</section>
+
+<section id="sem-servidor" class="reveal">
+  <div class="web-head">
+    <div>
+      <h2><span class="k">⇄</span><span class="w">ou converse sem servidor nenhum</span></h2>
+      <p class="sub">Uma página leve (uns 35 KB) para conversar direto entre navegadores, a dois ou em grupo de até
+         12, só com um convite. Sem conta, sem chave para guardar e sem servidor de chat, nem o seu.</p>
+    </div>
+    <a class="btn ghost" href="/web/p2p/">⇄ criar um convite</a>
+  </div>
+
+  <h3 class="web-label">como funciona <span>3 passos</span></h3>
+  <ol class="steps web-steps">
+    <li>Abra <a href="/web/p2p/"><code>/web/p2p/</code></a>, escolha um apelido e crie o <b>convite</b>. Mande o
+        link para a outra pessoa por onde quiser.</li>
+    <li>Ela abre o link e devolve o <b>link de resposta</b>. Você abre esse link no mesmo navegador (ou cola o
+        código na página do convite) e a conversa começa, direto entre os dois navegadores, por WebRTC.</li>
+    <li>Confiram o <b>código de segurança</b> que aparece ao lado de cada nome, por voz ou pessoalmente. Se for
+        igual nas duas telas, ninguém está no meio. Para pôr mais gente, qualquer um da conversa gera outro
+        convite.</li>
+  </ol>
+  <p class="web-hint">É um canal à parte: não usa a sua conta nem as chaves do crptochat, e nada fica gravado
+     (fechar a página encerra a conversa). A outra pessoa fica sabendo do seu IP, como numa chamada de vídeo. Por
+     padrão só funciona na mesma rede; para conversar pela internet, ligue o STUN nos ajustes da página, e aí o seu
+     IP público vai dentro do link do convite.</p>
 </section>
 
 <section id="novidades" class="reveal">
