@@ -1,6 +1,7 @@
 """Messages for someone offline: prekeys, the mailbox and what the server sees."""
 
 import json
+import os
 import time
 
 import pytest
@@ -257,6 +258,77 @@ def test_signed_prekeys_rotate_and_old_ones_still_open_mail(home):
             bob2.mail.store.data["spk"]["t"] = later        # keep the current one
             assert bob2.mail.store.rotate(later)
             assert bob2.mail.store.data["old"] == []
+    run(main())
+
+
+def test_a_restored_key_drops_the_prekeys_of_the_other_installation(home):
+    """Bob restores his key somewhere else (another computer, a browser). The one-time
+    keys the first installation left on the server must not be handed out any more:
+    nobody could open what is sealed to them."""
+    async def main():
+        async with Harness(home) as h:
+            alice, bob = await h.client("alice"), await h.client("bob")
+            await published(h, bob)
+            await alice.resolve("bob")
+            keys = "SELECT pub FROM onetime_keys WHERE nick_lower='bob'"
+            first = {bytes(r[0]) for r in h.server.db.execute(keys)}
+            await leave(h, bob)
+            os.rename(bob.mail.store.path, bob.mail.store.path + ".first")    # elsewhere: no prekeys on disk
+            bob2 = await back(h, "bob")
+            await until(lambda: opk_count(h, "bob") == mailbox.OPK_TARGET and not bob2.mail.busy)
+            assert not first & {bytes(r[0]) for r in h.server.db.execute(keys)}
+            await leave(h, bob2)
+            await alice.send_dm("bob", "chegou na instalação nova?")
+            bob3 = await back(h, "bob")
+            await until(lambda: messages(bob3, "@alice"))
+            assert messages(bob3, "@alice") == [("alice", "chegou na instalação nova?")]
+            await leave(h, bob3)
+
+            # and back to the first one, whose signed prekey may have the same number
+            os.replace(bob.mail.store.path + ".first", bob.mail.store.path)
+            bob4 = await back(h, "bob")
+            await published(h, bob4)
+            await leave(h, bob4)
+            await alice.close()
+            alice = await back(h, "alice")
+            await alice.send_dm("bob", "e na primeira?")
+            bob5 = await back(h, "bob")
+            await until(lambda: messages(bob5, "@alice"))
+            assert messages(bob5, "@alice") == [("alice", "e na primeira?")]
+    run(main())
+
+
+def test_coming_back_or_rotating_keeps_the_one_time_keys(home):
+    async def main():
+        async with Harness(home) as h:
+            bob = await h.client("bob")
+            await published(h, bob)
+            keys = "SELECT key_id, pub FROM onetime_keys WHERE nick_lower='bob' ORDER BY key_id"
+            before = h.server.db.execute(keys).fetchall()
+            bob.mail.store.data["spk"]["t"] -= mailbox.SPK_ROTATE + 1
+            bob.mail.store.save()
+            await leave(h, bob)
+            bob2 = await back(h, "bob")                       # same installation, a week later
+            await until(lambda: h.server.db.execute(
+                "SELECT spk_id FROM prekeys").fetchone()[0] != before[0][0] and bob2.mail.store.data["old"])
+            await until(lambda: not bob2.mail.busy)
+            assert h.server.db.execute(keys).fetchall() == before
+            assert not any('"reset"' in frame for frame in h.wire)
+    run(main())
+
+
+def test_a_server_that_does_not_say_whose_prekeys_it_has_still_works(home):
+    async def main():
+        async with Harness(home) as h:
+            status = h.server._prekey_status
+            h.server._prekey_status = lambda key: {k: v for k, v in status(key).items() if k != "spk"}
+            bob = await h.client("bob")
+            await published(h, bob)
+            await leave(h, bob)
+            bob2 = await back(h, "bob")
+            await until(lambda: any('"prekey_status"' in f for f in h.wire[-3:]) and not bob2.mail.busy)
+            assert opk_count(h, "bob") == mailbox.OPK_TARGET
+            assert not any('"reset"' in frame for frame in h.wire)
     run(main())
 
 
