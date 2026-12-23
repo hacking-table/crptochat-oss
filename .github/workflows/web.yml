@@ -34,7 +34,7 @@ jobs:
         run: python web/fetch_vendor.py
       - name: Dependências do build e do teste (ws e playwright, travadas no package-lock)
         run: cd web && npm ci --no-audit --no-fund --ignore-scripts
-      # build/test-only npm packages (nothing reaches the page), audited like pip-audit does for Python
+      # npm packages (build and test, plus the two bundled into p2p/), audited like pip-audit does for Python
       - name: Auditoria das dependências npm
         run: cd web && npm audit --package-lock-only --audit-level=moderate
       - name: crptochat (o servidor do teste ponta a ponta) e o Chromium do Playwright
@@ -42,6 +42,8 @@ jobs:
           pip install --require-hashes -r requirements/web.txt
           pip install --no-deps -e .
           cd web && npx --no-install playwright install --with-deps chromium
+      - name: Cifra e formato dos links da página p2p (no Node, sem navegador)
+        run: node --test web/p2p-unit.mjs
       - name: Build
         run: |
           python --version

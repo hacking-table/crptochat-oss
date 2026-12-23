@@ -619,18 +619,20 @@ if ($atual -eq $esperado) { "OK" } else { "NÃO CONFERE: não execute" }</code><
 
   <h3 class="web-label">como funciona <span>3 passos</span></h3>
   <ol class="steps web-steps">
-    <li>Abra <a href="/web/p2p/"><code>/web/p2p/</code></a>, escolha um apelido e crie o <b>convite</b>. Mande o
-        link para a outra pessoa por onde quiser.</li>
-    <li>Ela abre o link e devolve o <b>link de resposta</b>. Você abre esse link no mesmo navegador (ou cola o
-        código na página do convite) e a conversa começa, direto entre os dois navegadores, por WebRTC.</li>
-    <li>Confiram o <b>código de segurança</b> que aparece ao lado de cada nome, por voz ou pessoalmente. Se for
-        igual nas duas telas, ninguém está no meio. Para pôr mais gente, qualquer um da conversa gera outro
+    <li>Abra <a href="/web/p2p/"><code>/web/p2p/</code></a>, diga se a pessoa está na mesma rede ou longe e crie
+        o <b>convite</b>. Mande o link por onde quiser, ou mostre o QR code.</li>
+    <li>Ela abre o link e devolve o <b>link de resposta</b>. Você abre esse link no mesmo navegador (ou usa
+        “colar resposta e conectar”) e a conversa começa, direto entre os dois navegadores.</li>
+    <li>Toquem em <b>conferir</b> e leiam os <b>seis emojis</b> um para o outro, por voz ou pessoalmente. Se forem
+        iguais nas duas telas, ninguém está no meio. Para pôr mais gente, qualquer um da conversa gera outro
         convite.</li>
   </ol>
+  <p class="web-hint">A conversa é cifrada duas vezes: pelo navegador (DTLS) e, por dentro, com uma chave pós-quântica
+     combinada (P-256 + ML-KEM-768) que muda a cada mensagem.</p>
   <p class="web-hint">É um canal à parte: não usa a sua conta nem as chaves do crptochat, e nada fica gravado
      (fechar a página encerra a conversa). A outra pessoa fica sabendo do seu IP, como numa chamada de vídeo. Por
-     padrão só funciona na mesma rede; para conversar pela internet, ligue o STUN nos ajustes da página, e aí o seu
-     IP público vai dentro do link do convite.</p>
+     padrão só funciona na mesma rede; para conversar de longe, escolha “pela internet” ao criar o convite, e aí o
+     seu IP público vai dentro do link.</p>
 </section>
 
 <section id="novidades" class="reveal">

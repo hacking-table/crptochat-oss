@@ -13,7 +13,7 @@ Every zip is deterministic (fixed dates and order, hash-based .pyc), so the
 same commit builds the same bytes. dist/SHA256SUMS lists every file, for
 comparing what a host serves with what was built.
 
-dist/p2p/ is a separate, light page (a few KB of plain JavaScript, no Python):
+dist/p2p/ is a separate, light page (under 100 KB of plain JavaScript, no Python):
 a conversation straight between two browsers, by invite, with no chat server.
 """
 
@@ -35,6 +35,8 @@ DIST = os.path.join(HERE, "dist")
 FIXED = (1980, 1, 1, 0, 0, 0)
 SKIP_MODULES = {"server.py", "webgate.py", "admin.py", "dash.py", "stats.py", "selftest.py",   # server side
                 "ktaudit.py"}                                                                  # command line only
+P2P_LICENSES = {"kem.js": "/*! @noble/post-quantum, curves, hashes - MIT License (c) Paul Miller (paulmillr.com) */",
+                "qr.js": "/*! uqr - MIT License (c) Anthony Fu; QR Code generator (c) Project Nayuki */"}
 
 
 def app_zip(path: str) -> None:
@@ -58,7 +60,8 @@ def main() -> int:
         return 1
     if os.path.isdir(DIST):
         shutil.rmtree(DIST)
-    if not os.path.isdir(os.path.join(HERE, "node_modules", "ws")):
+    if not os.path.isdir(os.path.join(HERE, "node_modules", "ws")) \
+            or not os.path.isdir(os.path.join(HERE, "node_modules", "esbuild")):
         print("falta web/node_modules/: rode antes (cd web && npm ci)", file=sys.stderr)
         return 1
     # Everything but the page and the service worker lives under b/<build id>/: a page
@@ -115,6 +118,19 @@ def main() -> int:
     p2p = os.path.join(DIST, "p2p")
     shutil.copytree(os.path.join(HERE, "p2p"), p2p, ignore=shutil.ignore_patterns("*.mjs"))
     icons.write(p2p)
+    # its two dependencies (the ML-KEM-768 and the QR code), pinned by hash in
+    # package-lock.json, become one plain file each: the page's own code stays as written
+    try:
+        for name in ("kem.js", "qr.js"):
+            subprocess.run(["node", os.path.join(HERE, "node_modules", "esbuild", "bin", "esbuild"),
+                            os.path.join(HERE, "p2p", name), "--bundle", "--minify", "--format=esm",
+                            "--target=es2022", "--legal-comments=inline", "--log-level=warning",
+                            f"--banner:js={P2P_LICENSES[name]}", "--allow-overwrite",
+                            "--outfile=" + os.path.join(p2p, name)],
+                           check=True, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        sys.stderr.write(exc.stderr.decode(errors="replace")[-2000:])
+        return 1
     sums = []
     for base, _dirs, files in os.walk(DIST):
         for name in files:

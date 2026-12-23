@@ -1176,11 +1176,13 @@ Tudo vem da biblioteca [`cryptography`](https://cryptography.io); nenhuma cifra 
 
 ### No navegador, sem servidor
 
-`web/p2p/` é uma página leve (~30 KB, sem dependências) para conversar sem
+`web/p2p/` é uma página leve (~35 KB comprimida) para conversar sem
 servidor nenhum: você cria um convite, manda o link, a outra pessoa devolve um
 link de resposta e a conversa vai direto entre os navegadores, por WebRTC.
-Serve para grupo também (até 12 pessoas, cada um convida o próximo) e mostra
-um código de segurança por pessoa para conferir por outro canal. Não usa o
+Serve para grupo também (até 12 pessoas, cada um convida o próximo). A conversa
+é cifrada duas vezes (DTLS e, por dentro, P-256 + ML-KEM-768 com uma chave por
+mensagem), e seis emojis por pessoa, conferidos por voz, mostram se há alguém no
+meio. Não usa o
 protocolo nem as chaves do crptochat: é um canal separado, para quando não
 há servidor. Detalhes, limites e o que fica exposto (o IP vai para quem
 conversa com você; com o STUN, que vem desligado, o IP público vai dentro do

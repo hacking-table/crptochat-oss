@@ -2,7 +2,7 @@
 :root {
   --bg: #0b0b12; --panel: #14141f; --line: #303048;
   --cyan: #5ff; --cyan-deep: #4ceaff; --mag: #ff2ebd;
-  --text: #e6e6f0; --dim: #a0a0b8; --danger: #ff6b6b; --ok: #7dff9b;
+  --text: #e6e6f0; --dim: #a0a0b8; --danger: #ff6b6b; --ok: #7dff9b; --warn: #ffd166;
   --r: 14px; --r-sm: 8px;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
@@ -16,8 +16,9 @@ h2 { font-size: 16px; color: var(--cyan); margin: 0; overflow-wrap: anywhere; }
 .sub { color: var(--dim); text-align: center; font-size: 12.5px; margin: 0; }
 .panel { display: grid; gap: 12px; background: var(--panel); padding: 18px; border: 1px solid var(--line); border-radius: var(--r); }
 label { display: grid; gap: 6px; color: var(--dim); font-size: 12.5px; }
-label.row { display: flex; gap: 9px; align-items: flex-start; }
-input:not([type=checkbox]), textarea { font: inherit; font-size: 16px; color: var(--text); background: #0a0a12;
+label.row { display: flex; gap: 9px; align-items: center; min-height: 44px; }
+label.row input { flex: none; width: 20px; height: 20px; accent-color: var(--cyan-deep); }
+input:not([type=radio]), textarea { font: inherit; font-size: 16px; color: var(--text); background: #0a0a12;
   border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px 12px; width: 100%; }
 textarea { font-size: 12px; resize: vertical; word-break: break-all; }
 input:focus, textarea:focus { outline: none; border-color: var(--cyan); }
@@ -41,11 +42,29 @@ button:disabled { opacity: .45; cursor: wait; }
 #send { display: flex; gap: 8px; }
 #send input { flex: 1; }
 /* touch targets: at least 44px tall, so a finger finds them on a phone */
-.settings summary { cursor: pointer; color: var(--dim); font-size: 12.5px; padding: 13px 0; }
+summary { cursor: pointer; color: var(--dim); font-size: 12.5px; padding: 13px 0; }
 .settings { display: grid; gap: 8px; }
 .settings[open] > :not(summary) { margin-top: 8px; }
 #members { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 13px; }
 #members .nick { color: var(--mag); }
-#members .code { color: var(--text); word-spacing: 3px; }
 #members .off { color: var(--danger); }
 button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+details:not(.settings) { display: grid; gap: 8px; }
+details:not(.settings)[open] > :not(summary) { margin-top: 8px; }
+details > button, details > textarea { width: 100%; }
+fieldset { margin: 0; padding: 4px 12px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); min-width: 0; }
+legend { color: var(--dim); font-size: 12.5px; padding: 0 6px; }
+.step { color: var(--mag); font-size: 12.5px; }
+.hint.warn, #members .warn { color: var(--warn); }
+#members .ok { color: var(--ok); }
+#members li { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px; min-height: 28px; overflow-wrap: anywhere; }
+#members .verify { padding: 8px 12px; margin-left: auto; }
+.qr { display: block; width: min(100%, 300px); height: auto; margin: 0 auto; border-radius: var(--r-sm); image-rendering: pixelated; }
+/* six emoji, each with the name to read out loud */
+#check-emoji { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 8px; }
+#check-emoji li { display: grid; justify-items: center; gap: 2px; padding: 8px 4px; background: #0a0a12; border-radius: var(--r-sm); }
+#check-emoji .icon { font-size: 32px; line-height: 1.2; }
+#check-emoji .name { font-size: 12.5px; text-align: center; }
+button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+#log time { color: var(--dim); font-size: 11px; }
+#log .bad { color: var(--danger); }

@@ -1,12 +1,11 @@
 // crptochat p2p: a conversation straight between browsers, with no chat server,
-// for two people or a small group.
+// for two people or a small group. This file is the page and the group;
+// signal.js is what the links carry, crypto.js the end-to-end layer.
 //
 // The invite is a link whose fragment (#c=…, never sent to the site) carries the
-// WebRTC offer of the inviter: its network candidates and the fingerprint of its
-// DTLS certificate. The other person opens it and sends back an answer link (#r=…)
-// the same way. With both, the browsers connect directly and talk over a WebRTC
-// data channel, which is always encrypted (DTLS). Nothing goes through a server
-// but, optionally, a STUN request that tells each browser its public address.
+// network addresses of the inviter and the fingerprint of its DTLS certificate. The
+// other person opens it and sends back an answer link (#r=…) the same way. With
+// both, the browsers connect directly and talk over a WebRTC data channel.
 //
 // A group grows one invite at a time: any member can invite one more person. The
 // newcomer then connects straight to every other member (a full mesh); the offers
@@ -14,29 +13,29 @@
 // links that already exist. Every message goes from its author straight to each
 // member, so the group keeps working when the inviter leaves.
 //
-// Whoever can change an invite or an answer on the way, or relays the setup of a
-// link, could put themselves in the middle (they would swap the certificate
-// fingerprints). The safety code of each link, a hash of both fingerprints, shows
-// that: both ends see the same digits only if nobody did.
+// Whoever can change an invite and its answer on the way, or relays the setup of a
+// link, could put themselves in the middle. The six emoji of each link show that:
+// both ends see the same ones only if nobody did (crypto.js says why six are enough).
 //
 // Everything that comes from another browser (invites, answers, relayed setup,
-// messages) is untrusted: size-checked, parsed as JSON and only shown as text.
+// messages) is untrusted: size-checked, parsed strictly and only shown as text.
+
+import { EMOJI, Session } from "./crypto.js";
+import { ID_RE, MAX_CODE, decode, encode, randomId, sdpFingerprint } from "./signal.js";
+import { encode as qrEncode } from "./qr.js";
 
 const $ = (id) => document.getElementById(id);
-const VERSION = 2;
-const MAX_LINK = 12000;          // characters of a packed invite/answer
-const MAX_JSON = 32000;          // bytes once inflated
-const MAX_SDP = 20000;
 const MAX_TEXT = 4000;           // characters of one message
-const MAX_FRAME = 24000;         // characters of one data channel message
+const MAX_FRAME = 24000;         // bytes (or characters) of one data channel message
 const MAX_PEERS = 11;            // a group of 12
 const MAX_KNOWN = 24;            // names kept in the member list (linked or announced)
 const MAX_LINES = 2000;          // lines kept on screen
 const LINK_TIMEOUT = 30000;      // a link that does not open by then is dropped (it frees its place)
+const INVITE_MS = 60 * 60000;    // an unanswered invite stops working after this
+const BURST = 120, REFILL = 10;  // messages a member may send at once, and per second after that
 const NICK_MAX = 20;
 const STUN = [{ urls: "stun:stun.l.google.com:19302" }];
 const CHANNEL = "crptochat-p2p";
-const ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 
 const remember = (k, v) => {
   try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch { /* private mode */ }
@@ -46,77 +45,48 @@ const status = (text, kind = "") => { $("status").textContent = text; $("status"
 const show = (...ids) => {
   for (const id of ["start", "invite", "join", "reply", "handoff", "chat"]) $(id).hidden = !ids.includes(id);
 };
+const el = (tag, cls, text = "") => { const e = document.createElement(tag); e.className = cls; e.textContent = text; return e; };
+const clock = (when = new Date()) => when.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 
-// --------------------------------------------------------------- encoding
+// ------------------------------------------------------- text from others
 
-const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const unb64url = (text) => {
-  const s = text.replace(/-/g, "+").replace(/_/g, "/");
-  return Uint8Array.from(atob(s + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-};
-const randomId = () => b64url(crypto.getRandomValues(new Uint8Array(9)));
+// One message is one line: a line break inside it could draw a second line that
+// looks like someone else's message. No control characters, no direction overrides,
+// nothing invisible, and no towers of combining marks over the neighbouring lines.
+const INVISIBLE = /[\p{Cc}\p{Cf}\u034f\u115f\u1160\u2800\u3164\uffa0\u{e0000}-\u{e0fff}]/gu;
+const cleanText = (value) => value.replace(/[\t\n\r\v\f\u0085\u2028\u2029]+/g, " ").replace(INVISIBLE, "")
+  .replace(/(\p{M}{3})\p{M}+/gu, "$1");
+const cleanNick = (value) => (typeof value === "string"
+  ? [...cleanText(value.slice(0, 200)).replace(/\s+/g, " ").trim()].slice(0, NICK_MAX).join("") : "");
 
-async function pack(obj) {
-  const stream = new Blob([JSON.stringify(obj)]).stream().pipeThrough(new CompressionStream("deflate-raw"));
-  return b64url(new Uint8Array(await new Response(stream).arrayBuffer()));
+// Two members with the same name would be a way to pass for one of them.
+function uniqueNick(value, id) {
+  const nick = cleanNick(value) || "anônimo";
+  const fold = (s) => s.normalize("NFKC").toLowerCase().replace(/\s/g, "");
+  const taken = new Set([me.nick || "anônimo", ...[...known].filter(([other]) => other !== id).map(([, n]) => n)].map(fold));
+  let name = nick;
+  for (let i = 2; taken.has(fold(name)); i++) name = `${nick} (${i})`;
+  return name;
 }
 
-async function unpack(text) {
-  if (typeof text !== "string" || !text || text.length > MAX_LINK || !/^[A-Za-z0-9_-]+$/.test(text)) {
-    throw new Error("código inválido");
-  }
-  const reader = new Blob([unb64url(text)]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
-  const parts = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > MAX_JSON) { reader.cancel(); throw new Error("código grande demais"); }
-    parts.push(value);
-  }
-  const obj = JSON.parse(new TextDecoder().decode(await new Blob(parts).arrayBuffer()));
-  if (!obj || obj.v !== VERSION || !validSdp(obj.sdp) || !ID_RE.test(obj.id) || !ID_RE.test(obj.from)) {
-    throw new Error("código inválido (ou de outra versão da página)");
-  }
-  return { ...obj, nick: cleanNick(obj.nick) || "anônimo" };
-}
-
-// The DTLS certificate fingerprints an SDP announces. Browsers repeat the same
-// one per media section; two different ones would let a tampered invite add a
-// fingerprint the safety code covers while DTLS uses another, so they are refused.
-const FINGERPRINT_RE = /^a=fingerprint:(\S+) ([0-9A-Fa-f:]+)\s*$/gm;
-function sdpFingerprint(sdp) {
-  const found = new Set([...sdp.matchAll(FINGERPRINT_RE)].map((m) => `${m[1]} ${m[2]}`.toUpperCase()));
-  return found.size === 1 ? [...found][0] : null;
-}
-
-const validSdp = (sdp) => typeof sdp === "string" && sdp.length > 0 && sdp.length <= MAX_SDP && !!sdpFingerprint(sdp);
-
-// Text from another browser: no control characters, no direction overrides or
-// isolates (which can make a line read as something else), no invisible
-// characters. Nicks lose line breaks and tabs too.
-const INVISIBLE = /[\u007f-\u009f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
-const cleanText = (value) => value.replace(/[\u0000-\u0008\u000b-\u001f]/g, "").replace(INVISIBLE, "");
-
-function cleanNick(value) {
-  return typeof value === "string"
-    ? cleanText(value).replace(/[\t\n]/g, "").trim().slice(0, NICK_MAX)
-    : "";
-}
-
-// what the person pasted: the whole link, or just the code after #r= / #c=
-function codeFrom(text, key) {
-  const value = text.trim();
-  const at = value.indexOf(`#${key}=`);
-  return at >= 0 ? value.slice(at + key.length + 2) : value;
+// what the person pasted: the whole link (even inside a sentence), or just the code
+function codeFrom(text) {
+  const value = String(text).slice(0, 20000).trim();
+  const m = /#[cr]=([A-Za-z0-9_-]+)/.exec(value);
+  return m ? m[1] : value;
 }
 
 const link = (key, code) => `${location.origin}${location.pathname}#${key}=${code}`;
 
 // --------------------------------------------------------------- WebRTC
 
-function iceServers() { return $("stun").checked ? STUN : []; }
+const overInternet = () => $("net-wan").checked;
+
+let myCert = null;             // our DTLS certificate, the same on every link of this page
+
+function newPeer() {
+  return new RTCPeerConnection({ iceServers: overInternet() ? STUN : [], ...(myCert ? { certificates: [myCert] } : {}) });
+}
 
 // All the candidates go in the invite (no trickle: there is no server to send
 // late ones through). Gathering normally ends in well under a second; past the
@@ -131,17 +101,14 @@ function gathered(pc, ms = 5000) {
   });
 }
 
-// The safety code of a link: a hash of both DTLS certificate fingerprints, in a
-// fixed order, so both ends compute the same digits only when each one talks to
-// the other. Taken from the certificates DTLS actually used where the browser
-// shows them (our own certificate, and the one the other end presented on the
-// wire), not from what an SDP claims; otherwise from the SDPs, which validSdp
-// already limited to a single fingerprint each.
+// The DTLS certificates of a link, for the emoji: the ones DTLS actually used where
+// the browser shows them (our own, and the one the other end presented on the
+// wire), otherwise the ones in the descriptions.
 const hexFp = (bytes) => "SHA-256 " + [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join(":").toUpperCase();
 
 function localFingerprint(pc) {
   const cert = (pc.getConfiguration().certificates || [])[0];     // the one this link was made with
-  const own = cert && cert.getFingerprints().find((f) => f.algorithm.toLowerCase() === "sha-256");
+  const own = cert && cert.getFingerprints && cert.getFingerprints().find((f) => f.algorithm.toLowerCase() === "sha-256");
   return own ? `SHA-256 ${own.value.toUpperCase()}` : sdpFingerprint(pc.currentLocalDescription.sdp);
 }
 
@@ -151,123 +118,204 @@ async function remoteFingerprint(pc) {
   const certs = transport && typeof transport.getRemoteCertificates === "function" ? transport.getRemoteCertificates() : [];
   if (!certs || !certs.length) return claimed;
   const real = hexFp(await crypto.subtle.digest("SHA-256", certs[0]));
-  if (claimed && claimed.startsWith("SHA-256 ") && claimed !== real) throw new Error("certificado DTLS diferente do anunciado");
+  if (claimed && claimed !== real) throw new Error("certificado DTLS diferente do anunciado");
   return real;
-}
-
-async function safetyCode(pc) {
-  const fps = [localFingerprint(pc), await remoteFingerprint(pc)];
-  if (fps.some((f) => !f)) throw new Error("sem fingerprint DTLS");
-  fps.sort();
-  const data = new TextEncoder().encode("crptochat p2p v1\0" + fps.join("\n"));
-  const hash = new DataView(await crypto.subtle.digest("SHA-256", data));
-  const groups = [];
-  for (let i = 0; i < 6; i++) groups.push(String(hash.getUint32(i * 4) % 100000).padStart(5, "0"));
-  return groups.join(" ");
 }
 
 // ------------------------------------------------------------ the group
 
 const me = { id: randomId(), nick: "" };
-const links = new Map();      // member id -> { pc, dc, nick, code, open }: direct links
+const links = new Map();      // member id -> direct link (see addLink)
 const known = new Map();      // member id -> nick: everyone heard of, linked or not
-const invites = new Map();    // invite id -> { pc, dc }: invites waiting for an answer
+const refused = new Set();    // member ids whose emoji did not match: never linked again
+const invites = new Map();    // invite id -> { pc, dc, timer }: invites waiting for an answer
 let chatOpen = false;
-
-let myCert = null;             // our DTLS certificate, the same on every link of this page
-
-function newPeer() {
-  return new RTCPeerConnection({ iceServers: iceServers(), ...(myCert ? { certificates: [myCert] } : {}) });
-}
+let unread = 0;
 
 function line(cls, who, text) {
-  const p = document.createElement("p");
-  p.className = cls;
-  if (who) { const w = document.createElement("span"); w.className = "who"; w.textContent = who + ": "; p.append(w); }
+  const p = el("p", cls);
+  p.append(el("time", "", clock() + " "));
+  if (who) p.append(el("span", "who", who + ": "));
   p.append(document.createTextNode(text));
-  $("log").append(p);
-  while ($("log").childElementCount > MAX_LINES) $("log").firstElementChild.remove();
-  $("log").scrollTop = $("log").scrollHeight;
+  const log = $("log"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  log.append(p);
+  while (log.childElementCount > MAX_LINES) log.firstElementChild.remove();
+  if (atEnd || cls === "me") log.scrollTop = log.scrollHeight;     // reading older lines: stay there
+  if (cls === "them" && document.hidden) document.title = `(${++unread}) crptochat p2p`;
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { unread = 0; document.title = "crptochat p2p"; }
+});
 
 function render() {
   const list = $("members");
   list.replaceChildren();
+  let pending = 0;
   for (const [id, nick] of known) {
-    const li = document.createElement("li");
-    const name = document.createElement("span");
-    name.className = "nick"; name.textContent = nick;
-    const info = document.createElement("span");
-    const l = links.get(id);
-    if (l && l.open) { info.className = "code"; info.textContent = ` · código ${l.code || "…"}`; }
-    else { info.className = "off"; info.textContent = " · sem ligação direta"; }
+    const l = links.get(id), li = el("li", "");
     li.dataset.id = id;
-    li.append(name, info);
+    li.append(el("span", "nick", nick));
+    if (!l || !l.open) li.append(el("span", "off", " sem ligação direta"));
+    else if (l.verified) li.append(el("span", "ok", " ✓ conferido"));
+    else {
+      pending++;
+      const b = el("button", "ghost verify", id === checking ? "fechar" : "conferir");
+      b.type = "button";
+      b.addEventListener("click", () => { checking = id === checking ? null : id; render(); });
+      li.append(el("span", "warn", " não conferido"), b);
+    }
     list.append(li);
   }
-  const n = [...links.values()].filter((l) => l.open).length;
+  renderCheck();
+  const n = openLinks().length;
   $("peer").textContent = n ? `conectado direto com ${n} ${n === 1 ? "pessoa" : "pessoas"}, sem servidor` : "ninguém conectado";
+  $("unverified").hidden = !pending;
   $("more").disabled = links.size >= MAX_PEERS;
 }
 
-function sendTo(l, msg) {
-  if (l.dc && l.dc.readyState === "open") l.dc.send(JSON.stringify(msg));
+// ------------------------------------------------------- the emoji check
+
+let checking = null;          // the member whose emoji are on screen
+
+function renderCheck() {
+  const l = links.get(checking);
+  if (!l || !l.open || l.verified) checking = null;
+  $("check").hidden = !checking;
+  if (!checking) return;
+  $("check-nick").textContent = l.nick;
+  $("check-via").hidden = !l.via;
+  $("check-via").textContent = l.via ? `Quem fez a ligação entre vocês foi ${l.via}. Conferir mostra que ${l.via} não ficou no meio.` : "";
+  $("check-emoji").replaceChildren(...l.session.sas.map((i) => {
+    const li = el("li", "");
+    li.append(el("span", "icon", EMOJI[i].icon), el("span", "name", EMOJI[i].name));
+    return li;
+  }));
 }
 
-function openLinks(except) {
-  return [...links.entries()].filter(([id, l]) => l.open && id !== except);
+$("check-yes").addEventListener("click", () => {
+  const l = links.get(checking);
+  if (!l) return;
+  l.verified = true;
+  line("sys", "", `você conferiu ${l.nick}: ninguém está no meio desta ligação`);
+  render();
+});
+$("check-no").addEventListener("click", () => {
+  const id = checking, l = links.get(id);
+  if (!l) return;
+  refused.add(id);
+  line("sys bad", "", `os emojis de ${l.nick} não bateram: alguém pode estar no meio. A ligação foi cortada. ` +
+       "Não use o mesmo caminho para mandar outro convite.");
+  sendBye(l);
+  drop(id, l);
+});
+
+// ---------------------------------------------------------- links
+
+const openLinks = (except) => [...links].filter(([id, l]) => l.open && id !== except);
+
+// Encrypted, in order: each message waits for the one before it.
+function sendTo(l, msg) {
+  l.out = l.out.then(async () => {
+    const frame = await l.session.seal(msg);
+    if (l.dc.readyState === "open") l.dc.send(frame);
+  }).catch(() => {});
 }
+
+// In the clear (inside DTLS): the page is closing and cannot wait for the cipher.
+// Someone in the middle of DTLS could only do with it what they already can: cut the link.
+function sendBye(l) { try { if (l.dc && l.dc.readyState === "open") l.dc.send('{"t":"bye"}'); } catch { /* closing */ } }
 
 // A direct link to member `id` (known from the invite, the answer or the relayed
-// setup): its first message must say it is that member. `relayed`: set up through
-// another member, so it has to open in a short time (no person in the loop).
-function addLink(id, pc, dc, relayed = false) {
-  const l = { pc, dc: null, nick: known.get(id) || "", code: "", open: false };
+// setup). `dc`: ours, when this end made the offer (it then starts the handshake).
+// `via`: the member who relayed the setup; no person is in that loop, so it has to
+// open in a short time.
+function addLink(id, pc, dc, via = "") {
+  const l = { pc, dc: null, nick: known.get(id) || "", via, session: null, open: false, verified: false,
+              out: Promise.resolve(), in: Promise.resolve(), waiting: 0, credit: BURST, at: performance.now() };
   links.set(id, l);
   const bind = (channel) => {
     l.dc = channel;
-    channel.addEventListener("open", () => {
-      sendTo(l, { t: "hi", id: me.id, nick: me.nick,
-                  members: openLinks(id).map(([mid, m]) => ({ id: mid, nick: m.nick })) });
+    channel.binaryType = "arraybuffer";
+    l.in = new Promise((opened) => {
+      if (channel.readyState === "open") opened(); else channel.addEventListener("open", opened, { once: true });
+    }).then(async () => {
+      setTimeout(() => { if (!l.open) drop(id, l); }, LINK_TIMEOUT);
+      l.session = new Session(!!dc, { mine: me.id, theirs: id }, { mine: localFingerprint(pc), theirs: await remoteFingerprint(pc) });
+      if (dc) channel.send(JSON.stringify(await l.session.start()));
+    }).catch((err) => fail(id, l, err));
+    // one frame at a time, in the order they came: the cipher counts them
+    channel.addEventListener("message", (ev) => {
+      if (ev.data === '{"t":"bye"}') { l.in = l.in.then(() => drop(id, l)); return; }
+      if (!allowed(l)) { fail(id, l, new Error("mensagens demais")); return; }
+      l.in = l.in.then(() => (links.get(id) === l ? receive(id, l, ev.data) : null)).catch((err) => fail(id, l, err));
     });
-    channel.addEventListener("message", (ev) => receive(id, l, ev.data));
-    channel.addEventListener("close", () => drop(id, l));
+    channel.addEventListener("close", () => { l.in = l.in.then(() => drop(id, l)); });
   };
   if (dc) bind(dc); else pc.addEventListener("datachannel", (ev) => { if (!l.dc) bind(ev.channel); });
-  // a member announced by someone else that never answers (or does not exist) must
-  // not keep a place in the group: what does not open in time is dropped
-  if (relayed) setTimeout(() => { if (!l.open) drop(id, l); }, LINK_TIMEOUT);
+  if (via) setTimeout(() => { if (!l.open) drop(id, l); }, LINK_TIMEOUT);
   pc.addEventListener("connectionstatechange", () => {
     if (pc.connectionState === "failed" || pc.connectionState === "closed") drop(id, l);
   });
   return l;
 }
 
+// a member that floods is cut, before its messages cost any work
+function allowed(l) {
+  const now = performance.now();
+  l.credit = Math.min(BURST, l.credit + (now - l.at) * REFILL / 1000);
+  l.at = now;
+  return --l.credit >= 0;
+}
+
+function fail(id, l, err) {
+  if (links.get(id) !== l) return;
+  const why = `ligação com ${l.nick || "alguém"} cortada por segurança: ${err.message || err}`;
+  if (chatOpen) line("sys bad", "", why);
+  drop(id, l);
+  if (!chatOpen) status(why, "err");
+}
+
 function drop(id, l) {
   if (links.get(id) !== l) return;
   links.delete(id);
   try { l.pc.close(); } catch { /* already */ }
-  if (l.open) line("sys", "", `${l.nick || "alguém"} saiu da conversa`);
-  else if (!chatOpen) {
-    status("a conexão direta não passou (rede que bloqueia conexões entre aparelhos, ou o convite expirou). " +
-           "Tente outra rede, ou crie um convite novo.", "err");
-  }
   known.delete(id);
-  if (chatOpen) render();
-  if (chatOpen && !links.size) { line("sys", "", "a conversa terminou: não sobrou ninguém conectado"); $("text").disabled = true; }
+  if (l.open) line("sys", "", `${l.nick} saiu da conversa`);
+  else if (!chatOpen) {
+    status("a conexão direta não passou. " + (overInternet()
+      ? "Algumas redes (celular, empresa) bloqueiam conexões entre aparelhos: tente outra rede."
+      : "Se vocês não estão na mesma rede, os dois precisam escolher “em outro lugar, pela internet”.") +
+      " Depois crie um convite novo.", "err");
+    $("make").disabled = $("join-go").disabled = false;
+    show("start");
+    placeNet("start");
+  }
+  if (!chatOpen) return;
+  render();
+  if (!links.size) { line("sys", "", "a conversa terminou: não sobrou ninguém conectado"); $("text").disabled = true; }
 }
 
 async function receive(id, l, data) {
-  if (typeof data !== "string" || data.length > MAX_FRAME) return;
-  let msg;
-  try { msg = JSON.parse(data); } catch { return; }
+  if ((typeof data === "string" ? data.length : data.byteLength) > MAX_FRAME) throw new Error("mensagem grande demais");
+  if (!l.session.ready) {                         // only the handshake, before the keys
+    if (typeof data !== "string") throw new Error("mensagem antes do handshake");
+    const msg = JSON.parse(data);
+    if (!msg || typeof msg !== "object") throw new Error("handshake inválido");
+    const reply = await l.session.handshake(msg);
+    if (reply) l.dc.send(JSON.stringify(reply));
+    if (l.session.ready) {
+      sendTo(l, { t: "hi", id: me.id, nick: me.nick, members: openLinks(id).map(([mid, m]) => ({ id: mid, nick: m.nick })) });
+    }
+    return;
+  }
+  if (typeof data === "string") throw new Error("mensagem sem cifra");
+  const msg = await l.session.open(data);
   if (!msg || typeof msg.t !== "string") return;
   if (msg.t === "hi" && !l.open) {
-    if (msg.id !== id) { try { l.pc.close(); } catch { /* */ } drop(id, l); return; }   // not who it should be
-    l.nick = cleanNick(msg.nick) || "anônimo";
+    if (msg.id !== id) throw new Error("não é quem deveria ser");
+    l.nick = uniqueNick(msg.nick, id);
     l.open = true;
     known.set(id, l.nick);
-    try { l.code = await safetyCode(l.pc); } catch { l.code = "indisponível"; }
     enterChat();
     line("sys", "", `${l.nick} entrou na conversa`);
     // tell the others, and link up with the members this one already has
@@ -282,18 +330,16 @@ async function receive(id, l, data) {
     meet(msg, id);
     render();
   } else if (msg.t === "sig") {
-    await signal(id, l, msg);
-  } else if (msg.t === "bye") {
-    drop(id, l);
+    signal(id, l, msg).catch(() => {});           // not awaited: gathering must not hold the messages back
   }
 }
 
 // A member heard of through `via`. Of each pair, the one with the smaller id
 // starts the link, so two members never both do (no crossed offers).
 function meet(m, via) {
-  if (!m || !ID_RE.test(m.id) || m.id === me.id) return;
+  if (!m || !ID_RE.test(m.id) || m.id === me.id || refused.has(m.id)) return;
   if (!links.has(m.id) && (known.has(m.id) || known.size < MAX_KNOWN)) {
-    known.set(m.id, cleanNick(m.nick) || "anônimo");
+    known.set(m.id, uniqueNick(m.nick, m.id));
     // announced but never linked (it should have started the link, or does not exist): forgotten
     setTimeout(() => { if (!links.get(m.id)?.open && known.delete(m.id) && chatOpen) render(); }, LINK_TIMEOUT);
   }
@@ -301,39 +347,44 @@ function meet(m, via) {
   startMesh(m.id, via).catch(() => {});
 }
 
+const describe = (kind, pc) => encode({ kind, id: me.id, from: me.id, sdp: pc.localDescription.sdp });
+
 async function startMesh(target, via) {
+  const relay = links.get(via);
+  if (!relay) return;
   const pc = newPeer();
-  addLink(target, pc, pc.createDataChannel("chat", { ordered: true }), true);
+  addLink(target, pc, pc.createDataChannel("chat", { ordered: true }), relay.nick);
   await pc.setLocalDescription(await pc.createOffer());
   await gathered(pc);
-  const relay = links.get(via);
-  if (relay) sendTo(relay, { t: "sig", to: target, from: me.id, kind: "offer", sdp: pc.localDescription.sdp });
+  sendTo(relay, { t: "sig", to: target, from: me.id, code: await describe("offer", pc) });
 }
 
 // Link setup relayed by a member both ends are linked to. A member only relays
 // what the sender says about itself (from = the link it came on), and only to a
 // member it is linked to.
 async function signal(id, l, msg) {
-  if (!ID_RE.test(msg.to) || !ID_RE.test(msg.from) || !validSdp(msg.sdp)) return;
+  if (!ID_RE.test(msg.to) || !ID_RE.test(msg.from) || typeof msg.code !== "string" || msg.code.length > MAX_CODE) return;
   if (msg.to !== me.id) {
     const next = links.get(msg.to);
-    if (msg.from === id && next && next.open) sendTo(next, { t: "sig", to: msg.to, from: id, kind: msg.kind, sdp: msg.sdp });
+    if (msg.from === id && next && next.open) sendTo(next, { t: "sig", to: msg.to, from: id, code: msg.code });
     return;
   }
-  if (msg.kind === "offer") {
+  if (refused.has(msg.from)) return;
+  const setup = await decode(msg.code);
+  if (setup.from !== msg.from) return;
+  if (setup.kind === "offer") {
     if (links.has(msg.from) || links.size >= MAX_PEERS || !(msg.from < me.id)) return;
-    const pc = newPeer();
-    addLink(msg.from, pc, null, true);
+    const pc = newPeer(), fresh = addLink(msg.from, pc, null, l.nick);
     try {
-      await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+      await pc.setRemoteDescription({ type: "offer", sdp: setup.sdp });
       await pc.setLocalDescription(await pc.createAnswer());
       await gathered(pc);
-      sendTo(l, { t: "sig", to: msg.from, from: me.id, kind: "answer", sdp: pc.localDescription.sdp });
-    } catch { drop(msg.from, links.get(msg.from)); }
-  } else if (msg.kind === "answer") {
+      sendTo(l, { t: "sig", to: msg.from, from: me.id, code: await describe("answer", pc) });
+    } catch { drop(msg.from, fresh); }
+  } else {
     const target = links.get(msg.from);
     if (target && !target.open && target.pc.signalingState === "have-local-offer") {
-      try { await target.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }); } catch { drop(msg.from, target); }
+      try { await target.pc.setRemoteDescription({ type: "answer", sdp: setup.sdp }); } catch { drop(msg.from, target); }
     }
   }
 }
@@ -343,7 +394,7 @@ function enterChat() {
   chatOpen = true;
   show("chat");
   status("");
-  line("sys", "", "conversa aberta: cifrada entre os navegadores (DTLS), direto, sem servidor; nada é gravado");
+  line("sys", "", "conversa aberta: direto entre os navegadores, cifrada de ponta a ponta com chave pós-quântica; nada é gravado");
   $("text").focus();
 }
 
@@ -356,52 +407,105 @@ $("send").addEventListener("submit", (ev) => {
   $("text").value = "";
 });
 
-// leaving: tell everyone now (a vanished browser is only noticed after ~30 s)
-addEventListener("pagehide", () => {
-  for (const [, l] of links) { sendTo(l, { t: "bye" }); try { l.pc.close(); } catch { /* */ } }
+// ---------------------------------------------------------- leaving
+
+let leaving = false;
+function leave() {
+  for (const [, l] of links) { sendBye(l); try { l.pc.close(); } catch { /* */ } }
+}
+// tell everyone now (a vanished browser is only noticed after ~30 s)
+addEventListener("pagehide", leave);
+// closing the tab by accident would end the conversation, or void an invite already sent
+addEventListener("beforeunload", (ev) => { if (!leaving && (links.size || invites.size)) ev.preventDefault(); });
+$("quit").addEventListener("click", () => {
+  leaving = true;
+  leave();
+  $("log").replaceChildren();
+  $("text").value = "";
+  location.reload();                              // the keys and the text go with the page
 });
 
-// ------------------------------------------------------------ copy / share
+// ------------------------------------------------------ copy, share, QR
 
-async function copy(text, button) {
-  try { await navigator.clipboard.writeText(text); button.textContent = "copiado"; } catch { button.textContent = "selecione e copie"; }
-  setTimeout(() => { button.textContent = "copiar"; }, 2500);
+function drawQr(canvas, text) {
+  const { size, data } = qrEncode(text, { ecc: "L", border: 4 });
+  const scale = Math.max(3, Math.floor(600 / size));
+  canvas.width = canvas.height = size * scale;
+  const g = canvas.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, canvas.width, canvas.height);
+  g.fillStyle = "#000";
+  data.forEach((row, y) => row.forEach((on, x) => { if (on) g.fillRect(x * scale, y * scale, scale, scale); }));
 }
 
-function shareButtons(copyBtn, shareBtn, title, url) {
-  copyBtn.onclick = () => copy(url, copyBtn);
+// `prefix`: invite, reply or more: the three places a link is handed out
+function offerLink(prefix, title, url) {
+  $(prefix + "-link").value = url;
+  const copyBtn = $(prefix + "-copy"), shareBtn = $(prefix + "-share");
+  copyBtn.onclick = async () => {
+    try { await navigator.clipboard.writeText(url); copyBtn.textContent = "copiado"; } catch { copyBtn.textContent = "selecione e copie"; $(prefix + "-link").select(); }
+    setTimeout(() => { copyBtn.textContent = "copiar link"; }, 2500);
+  };
   if (navigator.share) { shareBtn.hidden = false; shareBtn.onclick = () => navigator.share({ title, url }).catch(() => {}); }
+  drawQr($(prefix + "-qr"), url);
+}
+
+// The answer box: "colar e conectar" reads the clipboard; pasting by hand connects too.
+function answerBox(prefix) {
+  const box = $(prefix + "-in");
+  $(prefix + "-paste").addEventListener("click", async () => {
+    try { box.value = await navigator.clipboard.readText(); } catch { status("o navegador não deixou ler a área de transferência: cole na caixa", "err"); box.focus(); return; }
+    acceptAnswer(box.value);
+  });
+  box.addEventListener("paste", () => setTimeout(() => acceptAnswer(box.value)));
+  $(prefix + "-go").addEventListener("click", () => acceptAnswer(box.value));
 }
 
 // ------------------------------------------------------------ invites
 
+function forget(id) {
+  const inv = invites.get(id);
+  if (!inv) return null;
+  clearTimeout(inv.timer);
+  invites.delete(id);
+  return inv;
+}
+
 async function makeInvite() {
   if (links.size + invites.size >= MAX_PEERS) throw new Error("o grupo já está cheio (12 pessoas)");
-  const id = randomId();
-  const pc = newPeer();
+  const id = randomId(), pc = newPeer(), until = Date.now() + INVITE_MS;
   const dc = pc.createDataChannel("chat", { ordered: true });
-  invites.set(id, { pc, dc });
-  await pc.setLocalDescription(await pc.createOffer());
-  await gathered(pc);
-  return link("c", await pack({ v: VERSION, id, from: me.id, nick: me.nick, sdp: pc.localDescription.sdp }));
+  invites.set(id, { pc, dc, timer: setTimeout(() => {
+    forget(id);
+    pc.close();
+    if (!chatOpen && !links.size) { show("start"); placeNet("start"); $("make").disabled = false; }
+    status("um convite venceu sem resposta: crie outro", "err");
+  }, INVITE_MS) });
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    const code = await encode({ kind: "offer", id, from: me.id, nick: me.nick, expires: Math.floor(until / 1000), sdp: pc.localDescription.sdp });
+    return { id, url: link("c", code), until: clock(new Date(until)) };
+  } catch (err) { forget(id); pc.close(); throw err; }
 }
 
 let answering = false;
-async function acceptAnswer(code) {
+async function acceptAnswer(text) {
   if (answering) return;
   answering = true;
   try {
-    const answer = await unpack(codeFrom(code, "r"));
-    const inv = invites.get(answer.id);
-    if (!inv) throw new Error("essa resposta é de outro convite, ou ele já foi usado");
+    const answer = await decode(codeFrom(text));
+    if (answer.kind !== "answer") throw new Error("isso é um convite. Cole aqui o link que a outra pessoa mandou de volta");
+    if (!invites.has(answer.id)) throw new Error("essa resposta é de outro convite, ou ele já foi usado");
     if (answer.from === me.id || links.has(answer.from)) throw new Error("essa pessoa já está na conversa");
-    invites.delete(answer.id);
-    known.set(answer.from, answer.nick);
+    if (refused.has(answer.from)) throw new Error("os emojis dessa pessoa não bateram antes");
+    const inv = forget(answer.id);
+    known.set(answer.from, uniqueNick(answer.nick, answer.from));
     addLink(answer.from, inv.pc, inv.dc);
     status("conectando…");
     await inv.pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
     $("more-panel").hidden = true;
-    $("more-answer").value = "";
+    $("more-in").value = $("answer-in").value = "";
+    if (chatOpen) status("");
   } catch (err) {
     status("resposta inválida: " + (err.message || err), "err");
   } finally {
@@ -425,9 +529,9 @@ $("make").addEventListener("click", async () => {
   $("make").disabled = true;
   status("preparando o convite…");
   try {
-    const url = await makeInvite();
-    $("invite-link").value = url;
-    shareButtons($("invite-copy"), $("invite-share"), "convite crptochat", url);
+    const { url, until } = await makeInvite();
+    offerLink("invite", "convite crptochat", url);
+    $("invite-until").textContent = until;
     show("invite");
     status("esperando a resposta…");
   } catch (err) {
@@ -435,14 +539,18 @@ $("make").addEventListener("click", async () => {
     $("make").disabled = false;
   }
 });
-$("answer-go").addEventListener("click", () => acceptAnswer($("answer-in").value));
+answerBox("answer");
 
+let moreId = null;             // the invite on screen in the chat; a new one voids it
 $("more").addEventListener("click", async () => {
   $("more").disabled = true;
   try {
-    const url = await makeInvite();
-    $("more-link").value = url;
-    shareButtons($("more-copy"), $("more-share"), "convite crptochat", url);
+    const old = moreId && forget(moreId);
+    if (old) old.pc.close();
+    const { id, url, until } = await makeInvite();
+    moreId = id;
+    offerLink("more", "convite crptochat", url);
+    $("more-until").textContent = until;
     $("more-panel").hidden = false;
   } catch (err) {
     status("não deu para criar o convite: " + (err.message || err), "err");
@@ -450,34 +558,67 @@ $("more").addEventListener("click", async () => {
     $("more").disabled = links.size >= MAX_PEERS;
   }
 });
-$("more-go").addEventListener("click", () => acceptAnswer($("more-answer").value));
+answerBox("more");
 
-async function acceptInvite(offer) {
+// ---------------------------------------------------------- an invite received
+
+let offered = null;            // the invite on screen, waiting for "aceitar"
+
+// the network choice is one control, shown in the panel that needs it
+function placeNet(where) { $(where + "-net").append($("net")); }
+
+async function openInvite(text) {
+  const offer = await decode(codeFrom(text));
+  if (offer.kind !== "offer") throw new Error("isso é uma resposta, não um convite. Abra ou cole no navegador que criou o convite");
+  offered = offer;
+  $("join-from").textContent = cleanNick(offer.nick) || "anônimo";
+  // never chosen for the person: it is their address that would go out
+  $("join-wan").hidden = !offer.internet;
+  $("join-late").hidden = !(offer.expires && offer.expires * 1000 < Date.now());
+  placeNet("join");
+  show("join");
+  status("");
+}
+
+$("join-go").addEventListener("click", async () => {
+  const offer = offered;
   me.nick = cleanNick($("join-nick").value) || "anônimo";
   remember("p2p.nick", me.nick);
   $("join-go").disabled = true;
   status("preparando a resposta…");
-  const pc = newPeer();
-  known.set(offer.from, offer.nick);
-  addLink(offer.from, pc, null);
-  await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
-  await pc.setLocalDescription(await pc.createAnswer());
-  await gathered(pc);
-  const url = link("r", await pack({ v: VERSION, id: offer.id, from: me.id, nick: me.nick, sdp: pc.localDescription.sdp }));
-  $("reply-link").value = url;
-  shareButtons($("reply-copy"), $("reply-share"), "resposta crptochat", url);
-  show("reply");
-  status("esperando quem te convidou usar a resposta…");
-}
+  try {
+    const pc = newPeer();
+    known.set(offer.from, uniqueNick(offer.nick, offer.from));
+    addLink(offer.from, pc, null);
+    await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    await gathered(pc);
+    const code = await encode({ kind: "answer", id: offer.id, from: me.id, nick: me.nick, sdp: pc.localDescription.sdp });
+    offerLink("reply", "resposta crptochat", link("r", code));
+    show("reply");
+    status("esperando quem te convidou usar a resposta…");
+  } catch (err) {
+    const l = links.get(offer.from);
+    if (l) drop(offer.from, l);
+    status("não deu para aceitar o convite: " + (err.message || err), "err");
+  }
+});
+
+$("open-go").addEventListener("click", () => {
+  openInvite($("open-in").value).catch((err) => status("convite inválido: " + (err.message || err), "err"));
+});
 
 // ---------------------------------------- an answer link opened in a tab
 
 function handOff(code) {
   show("handoff");
   const title = $("handoff-title"), text = $("handoff-text");
-  unpack(code).then((answer) => {
+  decode(code).then((answer) => {
+    if (answer.kind !== "answer") throw new Error("isso é um convite, não uma resposta");
+    let delivered = false;
     bc.addEventListener("message", (ev) => {
       if (ev.data && ev.data.t === "ack" && ev.data.id === answer.id) {
+        delivered = true;
         title.textContent = "resposta entregue";
         text.textContent = "A conversa abriu na aba do convite. Pode fechar esta aba.";
         text.className = "hint ok";
@@ -485,10 +626,11 @@ function handOff(code) {
     });
     bc.postMessage({ t: "answer", id: answer.id, code });
     setTimeout(() => {
-      if (title.textContent === "resposta entregue") return;
+      if (delivered) return;
       title.textContent = "a aba do convite não está aberta";
       text.textContent = "Este link de resposta só funciona no navegador que criou o convite, com aquela " +
-        "página ainda aberta. Se ela foi fechada, o convite expirou: peça outro.";
+        "página ainda aberta. Se ela está aberta em outro navegador ou aplicativo, copie o link e cole lá. " +
+        "Se foi fechada, o convite expirou: crie outro.";
       text.className = "hint err";
     }, 1500);
   }).catch((err) => {
@@ -501,37 +643,46 @@ function handOff(code) {
 // ------------------------------------------------------------------- start
 
 function missing() {
-  return ["RTCPeerConnection", "CompressionStream", "DecompressionStream", "BroadcastChannel"]
-    .filter((k) => !(k in window)).concat(window.isSecureContext && crypto.subtle ? [] : ["contexto seguro (https)"]);
+  return ["RTCPeerConnection", "BroadcastChannel"].filter((k) => !(k in window))
+    .concat(window.isSecureContext && crypto.subtle ? [] : ["contexto seguro (https)"]);
 }
 
+function takeHash() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);   // not kept in the bar
+  return { invite: params.get("c"), answer: params.get("r") };
+}
+
+// a link pasted in the address bar of a page already open only changes the fragment
+addEventListener("hashchange", () => {
+  const { invite, answer } = takeHash();
+  if (answer && invites.size) acceptAnswer(answer);
+  else if (answer && !links.size) handOff(answer);
+  else if (invite && !links.size && !invites.size) openInvite(invite).catch((err) => status("convite inválido: " + (err.message || err), "err"));
+  else if (invite) status("esta aba já tem uma conversa ou um convite: abra o link em outra aba", "err");
+});
+
 async function start() {
-  // off unless chosen: with STUN the invite carries your public IP address
-  $("stun").checked = remember("p2p.stun") === "1";
-  $("stun").addEventListener("change", () => remember("p2p.stun", $("stun").checked ? "1" : "0"));
+  // inside another site's frame, that site could cover the buttons with its own
+  if (window.top !== window.self) { status("esta página não funciona dentro de outro site: abra o endereço direto", "err"); return; }
+  // off unless chosen: over the internet, the invite carries your public IP address
+  $(remember("p2p.stun") === "1" ? "net-wan" : "net-lan").checked = true;
+  for (const id of ["net-lan", "net-wan"]) $(id).addEventListener("change", () => remember("p2p.stun", overInternet() ? "1" : "0"));
   $("nick").value = $("join-nick").value = remember("p2p.nick") || "";
   const lack = missing();
   if (lack.length) {
-    status(`este navegador não tem ${lack.join(", ")}: atualize o navegador (Safari 16.4+, Chrome/Edge 80+, Firefox 113+).`, "err");
+    status(`este navegador não tem ${lack.join(", ")}: atualize o navegador.`, "err");
     return;
   }
   try {
     myCert = await RTCPeerConnection.generateCertificate({ name: "ECDSA", namedCurve: "P-256" });
   } catch { myCert = null; }                     // the browser makes one per link instead
-  const params = new URLSearchParams(location.hash.slice(1));
-  if (location.hash) history.replaceState(null, "", location.pathname + location.search);   // not kept in the bar
-  const invite = params.get("c"), answer = params.get("r");
+  const { invite, answer } = takeHash();
   if (answer) { handOff(answer); return; }
   if (invite) {
-    unpack(invite).then((offer) => {
-      $("join-from").textContent = offer.nick;
-      $("join-go").addEventListener("click", () => acceptInvite(offer).catch((err) => {
-        status("não deu para aceitar o convite: " + (err.message || err), "err");
-      }));
-      show("join");
-    }).catch((err) => { show("start"); status("convite inválido: " + (err.message || err), "err"); });
-    return;
+    try { await openInvite(invite); return; } catch (err) { status("convite inválido: " + (err.message || err), "err"); }
   }
+  placeNet("start");
   show("start");
 }
 
