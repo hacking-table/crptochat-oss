@@ -6,8 +6,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EMOJI, Session, b64url, unb64url } from "./p2p/crypto.js";
-import { MAX_CANDIDATES, decode, encode, randomId, sdpFingerprint } from "./p2p/signal.js";
+import { MAX_CANDIDATES, decode, encode, isId, randomId, sdpFingerprint } from "./p2p/signal.js";
 import { ml_kem768 } from "./p2p/kem.js";
+import { cleanNick, cleanText, uniqueNick } from "./p2p/text.js";
 
 const ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"], fps = ["SHA-256 AA", "SHA-256 BB"];
 const pair = (i = ids, f = fps, fSeenByR = f) => [
@@ -270,4 +271,26 @@ test("fuzz: 20 mil convites adulterados com checksum válido, o SDP continua no 
 
 test("SDP próprio com dois certificados diferentes não vira convite", async () => {
   await assert.rejects(make({ sdp: sdp(CANDS, `\r\na=fingerprint:sha-256 ${FP.replace("01", "02")}`) }), /certificado/);
+});
+
+test("nome que só muda no invisível conta como repetido", () => {
+  for (const same of ["ana", "Ana", "a na", "ana\uFE0F", "a\u180Bna", "an\u17B4a", "\u200Bana", "an\u00ADa", "ana\u{E0101}", "ａｎａ", "\u3164ana"]) {
+    assert.match(uniqueNick(same, ["ana"]), / \(2\)$/, JSON.stringify(same));
+  }
+  assert.equal(uniqueNick("ana\uFE0F", ["ana", "ana (2)"]), "ana (3)");
+  assert.equal(uniqueNick("bia", ["ana"]), "bia");
+  assert.equal(uniqueNick("\uFE0F\u17B4 ", []), "anônimo");
+  assert.equal(cleanNick({ toString: () => "ana" }), "");
+  assert.equal([...cleanNick("🦊".repeat(50))].length, 20);
+});
+
+test("mensagem: uma linha só, sem corrida de espaços, e o emoji inteiro", () => {
+  assert.equal(cleanText("oi" + " ".repeat(300) + "10:05 ana: x"), "oi 10:05 ana: x");
+  assert.equal(cleanText("oi\u00A0\u3000\u200B \u2003\r\n\t10:05"), "oi 10:05");
+  assert.equal(cleanText("❤\uFE0F"), "❤\uFE0F");
+});
+
+test("id de membro só é aceito como texto", () => {
+  assert.ok(isId(randomId()));
+  for (const v of [["aaaaaaaaaaaa"], { toString: () => "aaaaaaaaaaaa" }, null, 1e11, "aaaaaaaaaaaa\n", "curto"]) assert.ok(!isId(v));
 });

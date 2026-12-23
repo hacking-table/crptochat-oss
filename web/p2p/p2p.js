@@ -21,8 +21,9 @@
 // messages) is untrusted: size-checked, parsed strictly and only shown as text.
 
 import { EMOJI, Session } from "./crypto.js";
-import { ID_RE, MAX_CODE, decode, encode, randomId, sdpFingerprint } from "./signal.js";
+import { MAX_CODE, decode, encode, isId, randomId, sdpFingerprint } from "./signal.js";
 import { encode as qrEncode } from "./qr.js";
+import { cleanNick, cleanText, uniqueNick } from "./text.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_TEXT = 4000;           // characters of one message
@@ -33,7 +34,6 @@ const MAX_LINES = 2000;          // lines kept on screen
 const LINK_TIMEOUT = 30000;      // a link that does not open by then is dropped (it frees its place)
 const INVITE_MS = 60 * 60000;    // an unanswered invite stops working after this
 const BURST = 120, REFILL = 10;  // messages a member may send at once, and per second after that
-const NICK_MAX = 20;
 const STUN = [{ urls: "stun:stun.l.google.com:19302" }];
 const CHANNEL = "crptochat-p2p";
 
@@ -48,26 +48,9 @@ const show = (...ids) => {
 const el = (tag, cls, text = "") => { const e = document.createElement(tag); e.className = cls; e.textContent = text; return e; };
 const clock = (when = new Date()) => when.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 
-// ------------------------------------------------------- text from others
+// ------------------------------------------------------- names and links
 
-// One message is one line: a line break inside it could draw a second line that
-// looks like someone else's message. No control characters, no direction overrides,
-// nothing invisible, and no towers of combining marks over the neighbouring lines.
-const INVISIBLE = /[\p{Cc}\p{Cf}\u034f\u115f\u1160\u2800\u3164\uffa0\u{e0000}-\u{e0fff}]/gu;
-const cleanText = (value) => value.replace(/[\t\n\r\v\f\u0085\u2028\u2029]+/g, " ").replace(INVISIBLE, "")
-  .replace(/(\p{M}{3})\p{M}+/gu, "$1");
-const cleanNick = (value) => (typeof value === "string"
-  ? [...cleanText(value.slice(0, 200)).replace(/\s+/g, " ").trim()].slice(0, NICK_MAX).join("") : "");
-
-// Two members with the same name would be a way to pass for one of them.
-function uniqueNick(value, id) {
-  const nick = cleanNick(value) || "anônimo";
-  const fold = (s) => s.normalize("NFKC").toLowerCase().replace(/\s/g, "");
-  const taken = new Set([me.nick || "anônimo", ...[...known].filter(([other]) => other !== id).map(([, n]) => n)].map(fold));
-  let name = nick;
-  for (let i = 2; taken.has(fold(name)); i++) name = `${nick} (${i})`;
-  return name;
-}
+const nickFor = (value, id) => uniqueNick(value, [me.nick || "anônimo", ...[...known].filter(([other]) => other !== id).map(([, n]) => n)]);
 
 // what the person pasted: the whole link (even inside a sentence), or just the code
 function codeFrom(text) {
@@ -97,6 +80,18 @@ function gathered(pc, ms = 5000) {
     const timer = setTimeout(done, ms);
     pc.addEventListener("icegatheringstatechange", () => {
       if (pc.iceGatheringState === "complete") { clearTimeout(timer); done(); }
+    });
+  });
+}
+
+// On a busy device the channel can open before the browser records the descriptions
+// it was made from (seen under load): the fingerprints are read only after that.
+function settled(pc) {
+  const done = () => pc.signalingState === "stable" && pc.currentLocalDescription && pc.currentRemoteDescription;
+  if (done()) return null;
+  return new Promise((ok) => {
+    pc.addEventListener("signalingstatechange", function check() {
+      if (done()) { pc.removeEventListener("signalingstatechange", check); ok(); }
     });
   });
 }
@@ -240,6 +235,7 @@ function addLink(id, pc, dc, via = "") {
       if (channel.readyState === "open") opened(); else channel.addEventListener("open", opened, { once: true });
     }).then(async () => {
       setTimeout(() => { if (!l.open) drop(id, l); }, LINK_TIMEOUT);
+      await settled(pc);
       l.session = new Session(!!dc, { mine: me.id, theirs: id }, { mine: localFingerprint(pc), theirs: await remoteFingerprint(pc) });
       if (dc) channel.send(JSON.stringify(await l.session.start()));
     }).catch((err) => fail(id, l, err));
@@ -313,7 +309,7 @@ async function receive(id, l, data) {
   if (!msg || typeof msg.t !== "string") return;
   if (msg.t === "hi" && !l.open) {
     if (msg.id !== id) throw new Error("não é quem deveria ser");
-    l.nick = uniqueNick(msg.nick, id);
+    l.nick = nickFor(msg.nick, id);
     l.open = true;
     known.set(id, l.nick);
     enterChat();
@@ -337,9 +333,9 @@ async function receive(id, l, data) {
 // A member heard of through `via`. Of each pair, the one with the smaller id
 // starts the link, so two members never both do (no crossed offers).
 function meet(m, via) {
-  if (!m || !ID_RE.test(m.id) || m.id === me.id || refused.has(m.id)) return;
+  if (!m || !isId(m.id) || m.id === me.id || refused.has(m.id)) return;
   if (!links.has(m.id) && (known.has(m.id) || known.size < MAX_KNOWN)) {
-    known.set(m.id, uniqueNick(m.nick, m.id));
+    known.set(m.id, nickFor(m.nick, m.id));
     // announced but never linked (it should have started the link, or does not exist): forgotten
     setTimeout(() => { if (!links.get(m.id)?.open && known.delete(m.id) && chatOpen) render(); }, LINK_TIMEOUT);
   }
@@ -363,7 +359,7 @@ async function startMesh(target, via) {
 // what the sender says about itself (from = the link it came on), and only to a
 // member it is linked to.
 async function signal(id, l, msg) {
-  if (!ID_RE.test(msg.to) || !ID_RE.test(msg.from) || typeof msg.code !== "string" || msg.code.length > MAX_CODE) return;
+  if (!isId(msg.to) || !isId(msg.from) || typeof msg.code !== "string" || msg.code.length > MAX_CODE) return;
   if (msg.to !== me.id) {
     const next = links.get(msg.to);
     if (msg.from === id && next && next.open) sendTo(next, { t: "sig", to: msg.to, from: id, code: msg.code });
@@ -492,6 +488,7 @@ let answering = false;
 async function acceptAnswer(text) {
   if (answering) return;
   answering = true;
+  let made = null;
   try {
     const answer = await decode(codeFrom(text));
     if (answer.kind !== "answer") throw new Error("isso é um convite. Cole aqui o link que a outra pessoa mandou de volta");
@@ -499,14 +496,15 @@ async function acceptAnswer(text) {
     if (answer.from === me.id || links.has(answer.from)) throw new Error("essa pessoa já está na conversa");
     if (refused.has(answer.from)) throw new Error("os emojis dessa pessoa não bateram antes");
     const inv = forget(answer.id);
-    known.set(answer.from, uniqueNick(answer.nick, answer.from));
-    addLink(answer.from, inv.pc, inv.dc);
+    known.set(answer.from, nickFor(answer.nick, answer.from));
+    made = [answer.from, addLink(answer.from, inv.pc, inv.dc)];
     status("conectando…");
     await inv.pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
     $("more-panel").hidden = true;
     $("more-in").value = $("answer-in").value = "";
     if (chatOpen) status("");
   } catch (err) {
+    if (made) drop(...made);                      // the browser refused it: the link must not keep its place
     status("resposta inválida: " + (err.message || err), "err");
   } finally {
     answering = false;
@@ -588,7 +586,7 @@ $("join-go").addEventListener("click", async () => {
   status("preparando a resposta…");
   try {
     const pc = newPeer();
-    known.set(offer.from, uniqueNick(offer.nick, offer.from));
+    known.set(offer.from, nickFor(offer.nick, offer.from));
     addLink(offer.from, pc, null);
     await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
     await pc.setLocalDescription(await pc.createAnswer());

@@ -118,6 +118,13 @@ def main() -> int:
     p2p = os.path.join(DIST, "p2p")
     shutil.copytree(os.path.join(HERE, "p2p"), p2p, ignore=shutil.ignore_patterns("*.mjs"))
     icons.write(p2p)
+    # scripts and style go under a/<their hash>/: a page never runs the files of
+    # another build, whatever the browser has in its cache
+    parts = os.path.join(p2p, "a", "_")
+    os.makedirs(parts)
+    for name in sorted(os.listdir(p2p)):
+        if name.endswith((".js", ".css")):
+            os.rename(os.path.join(p2p, name), os.path.join(parts, name))
     # its two dependencies (the ML-KEM-768 and the QR code), pinned by hash in
     # package-lock.json, become one plain file each: the page's own code stays as written
     try:
@@ -126,11 +133,27 @@ def main() -> int:
                             os.path.join(HERE, "p2p", name), "--bundle", "--minify", "--format=esm",
                             "--target=es2022", "--legal-comments=inline", "--log-level=warning",
                             f"--banner:js={P2P_LICENSES[name]}", "--allow-overwrite",
-                            "--outfile=" + os.path.join(p2p, name)],
+                            "--outfile=" + os.path.join(parts, name)],
                            check=True, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except subprocess.CalledProcessError as exc:
         sys.stderr.write(exc.stderr.decode(errors="replace")[-2000:])
         return 1
+    digest = hashlib.sha256()
+    for name in sorted(os.listdir(parts)):
+        with open(os.path.join(parts, name), "rb") as fh:
+            digest.update(name.encode() + b"\0" + hashlib.sha256(fh.read()).digest())
+    assets = f"a/{digest.hexdigest()[:16]}"
+    os.rename(parts, os.path.join(p2p, assets))
+    with open(os.path.join(p2p, "index.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    for ref in ('href="style.css"', 'src="p2p.js"'):
+        if page.count(ref) != 1:
+            print(f"p2p/index.html sem {ref}", file=sys.stderr)
+            return 1
+        attr, name = ref.rstrip('"').split('="')
+        page = page.replace(ref, f'{attr}="{assets}/{name}"')
+    with open(os.path.join(p2p, "index.html"), "w", encoding="utf-8") as fh:
+        fh.write(page)
     sums = []
     for base, _dirs, files in os.walk(DIST):
         for name in files:

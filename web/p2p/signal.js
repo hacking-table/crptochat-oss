@@ -16,7 +16,7 @@ import { b64url, unb64url } from "./crypto.js";
 export const VERSION = 3;
 export const MAX_CODE = 1200;             // characters
 export const MAX_CANDIDATES = 12;
-export const ID_RE = /^[A-Za-z0-9_-]{12}$/;
+export const isId = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{12}$/.test(v);   // a RegExp alone takes ["…"] too
 const ICE = /^[A-Za-z0-9+/]+$/;
 const KIND = { offer: 1, answer: 2 };
 const V4 = 0, V6 = 1, MDNS = 2, REFLEXIVE = 4;     // the type+family byte

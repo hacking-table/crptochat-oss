@@ -322,8 +322,11 @@ conversa continua enquanto houver duas pessoas.
 - Limites contra quem entra para atrapalhar: tamanho de cada link e mensagem;
   quem inunda é cortado; no máximo 24 nomes conhecidos, e nomes anunciados que não
   se ligam em 30 s somem; nome repetido ganha um número (`ana (2)`); apelidos e
-  mensagens sem caracteres de controle, de direção (bidi) ou invisíveis, e cada
-  mensagem numa linha só (uma quebra de linha não forja a fala de outra pessoa).
+  mensagens sem caracteres de controle, de direção (bidi) ou invisíveis; cada
+  mensagem fica numa linha só, sem corridas de espaços, e o que não cabe na
+  largura continua recuado (não dá para forjar a fala de outra pessoa).
+- Scripts e estilo ficam em `p2p/a/<hash>/`: o cache do navegador nunca mistura a
+  página de um build com o código de outro.
 - Nenhuma mensagem fica guardada: fechar a aba encerra a conversa. No
   `localStorage` do site ficam só `p2p.nick` (o último apelido usado) e
   `p2p.stun` (a escolha da rede). *Sair e apagar* avisa os outros e recarrega a

@@ -35,7 +35,8 @@ button:disabled { opacity: .45; cursor: wait; }
 #chat { display: grid; gap: 10px; }
 #log { min-height: 40vh; max-height: 60vh; overflow-y: auto; background: #0a0a12; border: 1px solid var(--line);
   border-radius: var(--r-sm); padding: 10px; font-size: 14px; }
-#log p { margin: 0 0 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
+/* the lines a message wraps into are indented: they cannot pass for a new message */
+#log p { margin: 0 0 4px; overflow-wrap: anywhere; padding-left: 2em; text-indent: -2em; }
 #log .who { color: var(--mag); }
 #log .me .who { color: var(--cyan); }
 #log .sys { color: var(--dim); font-style: italic; }

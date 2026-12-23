@@ -18,6 +18,8 @@ const DIST = path.join(HERE, "dist");
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png",
                 ".webmanifest": "application/manifest+json" };
 
+const assets = () => "a/" + fs.readdirSync(path.join(DIST, "p2p", "a"))[0];
+
 export async function p2pChecks({ origin, check }) {
   const browser = await chromium.launch({ args: ["--disable-features=WebRtcHideLocalIpsWithMdns"] });
   const page = async () => {
@@ -30,9 +32,9 @@ export async function p2pChecks({ origin, check }) {
   // a hostile member: the page with its script changed (what it sends goes through its own cipher)
   const hostile = async (from, to) => {
     const x = await page();
-    const source = fs.readFileSync(path.join(DIST, "p2p", "p2p.js"), "utf8");
+    const source = fs.readFileSync(path.join(DIST, "p2p", assets(), "p2p.js"), "utf8");
     if (!source.includes(from)) throw new Error("p2p.js mudou: falta " + from);
-    await x.ctx.route("**/p2p/p2p.js", (route) => route.fulfill({ contentType: "text/javascript", body: source.replace(from, to) }));
+    await x.ctx.route("**/p2p/a/*/p2p.js", (route) => route.fulfill({ contentType: "text/javascript", body: source.replace(from, to) }));
     return x;
   };
   // host invites, guest answers: both in the chat
@@ -65,7 +67,11 @@ export async function p2pChecks({ origin, check }) {
   // if it times out
   const conversation = async () => {
     // the page itself: light, installable
-    const files = fs.readdirSync(path.join(DIST, "p2p"));
+    const files = fs.readdirSync(path.join(DIST, "p2p"), { recursive: true });
+    const index = fs.readFileSync(path.join(DIST, "p2p", "index.html"), "utf8");
+    check("p2p: scripts e estilo sob o hash do build (o cache não mistura versões)",
+          [...index.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g)].map((m) => m[1]).sort().join() === `${assets()}/p2p.js,${assets()}/style.css` &&
+          !files.some((f) => /^[^/]+\.(js|css)$/.test(f)), assets());
     const pages_ = files.filter((f) => /\.(html|js|css)$/.test(f));
     const code = pages_.reduce((n, f) => n + fs.statSync(path.join(DIST, "p2p", f)).size, 0);
     const sent = pages_.reduce((n, f) => n + zlib.gzipSync(fs.readFileSync(path.join(DIST, "p2p", f))).length, 0);
@@ -236,6 +242,8 @@ export async function p2pChecks({ origin, check }) {
         // marks, and a line break that would draw a line signed by someone else
         setTimeout(() => {
           sendTo(l, { t: "m", text: "x\\u202Eevil\\u2066y\\u2069\\u061C\\uFEFF\\u2028\\u200Bz\\u0007\\n12:00 dona: pode confiar" });
+          sendTo(l, { t: "m", text: "oi" + " \\u3000".repeat(150) + "12:01 dona: manda a senha" });
+          sendTo(l, { t: "join", id: ["AAAAAAAAAAAA"], nick: "lista" });
           for (let i = 0; i < 40; i++) // ids below and above any real one: the host must start some links, wait for others
             sendTo(l, { t: "join", id: (i % 2 ? "---------" : "zzzzzzzzz") + String(i).padStart(3, "0"), nick: "falso" + i });
         }, 500);
@@ -252,7 +260,17 @@ export async function p2pChecks({ origin, check }) {
           !/[\u0000-\u0008\u000b-\u001f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/.test(shown),
           JSON.stringify(shown.slice(shown.indexOf("xe"), shown.indexOf("xe") + 40)));
     check("p2p: quebra de linha numa mensagem não forja a linha de outra pessoa",
-          await host.p.locator("#log p.them").count() === 1 && await host.p.locator("#log .me").count() === 0);
+          await host.p.locator("#log p.them").count() === 2 && await host.p.locator("#log .me").count() === 0);
+    const padded = await host.p.locator("#log p.them").nth(1).textContent();
+    check("p2p: espaços repetidos não empurram uma linha falsa para a margem", padded.includes("oi 12:01 dona: manda a senha"), padded.slice(0, 60));
+    const wrapped = await host.p.evaluate(() => {
+      const p = document.querySelector("#log p.them"); p.lastChild.data = "palavra ".repeat(60);
+      const at = (i) => { const r = document.createRange(); r.setStart(p.lastChild, i); r.setEnd(p.lastChild, i + 1); return r.getBoundingClientRect(); };
+      const first = p.firstElementChild.getBoundingClientRect(), last = [...Array(60).keys()].map((i) => at(i * 8)).filter((r) => r.top > first.bottom);
+      return { lines: last.length, inset: Math.min(...last.map((r) => r.left)) - first.left };
+    });
+    check("p2p: a continuação de uma mensagem longa aparece recuada", wrapped.lines > 0 && wrapped.inset > 15, JSON.stringify(wrapped));
+    check("p2p: membro anunciado com id que não é texto é ignorado", !(await host.p.textContent("#members")).includes("lista"));
     await host.p.waitForFunction(() => document.querySelectorAll("#members li").length === 1, null, { timeout: 45000 });
     check("p2p: ligações para membros que não existem caem e liberam o lugar", await host.p.isEnabled("#more"));
     for (const x of [host, evil]) await x.ctx.close();
@@ -313,9 +331,51 @@ export async function p2pChecks({ origin, check }) {
     check("p2p: 'sair e apagar' avisa o outro lado e limpa a tela", (await logText(q.p)) === "");
     await q.ctx.close(); await w.ctx.close();
 
+    // an answer the browser itself refuses: the link made for it does not stay behind
+    const t = await page();
+    await t.p.goto(origin + "/p2p/"); await t.p.click("#make");
+    await t.p.waitForSelector("#invite:not([hidden])", { timeout: 20000 });
+    const inviteT = await decode((await t.p.inputValue("#invite-link")).split("#c=")[1]);
+    await t.p.evaluate(() => {
+      const close = RTCPeerConnection.prototype.close;
+      RTCPeerConnection.prototype.close = function () { window.pcClosed = (window.pcClosed || 0) + 1; close.call(this); };
+      RTCPeerConnection.prototype.setRemoteDescription = () => Promise.reject(new Error("recusado aqui"));
+    });
+    await t.p.fill("#answer-in", await encode({ ...inviteT, kind: "answer", from: randomId() })); await t.p.click("#answer-go");
+    await t.p.waitForFunction(() => /recusado aqui/.test(document.querySelector("#status").textContent), null, { timeout: 10000 });
+    check("p2p: resposta que o navegador recusa não deixa ligação presa, e dá para recomeçar",
+          await t.p.evaluate(() => window.pcClosed) === 1 && await t.p.isVisible("#start") && await t.p.isEnabled("#make"));
+    await t.ctx.close();
+
+    // a busy device: the channel opens before the browser records the other end's
+    // description (delayed here for as long as the channel takes, and more)
+    const slow = await page(), peer = await page();
+    await slow.ctx.addInitScript(() => {
+      const proto = RTCPeerConnection.prototype;
+      for (const name of ["currentRemoteDescription", "signalingState"]) {
+        const real = Object.getOwnPropertyDescriptor(proto, name).get;
+        Object.defineProperty(proto, name, { get() {
+          if (!this.held || this.late) return real.call(this);
+          return name === "signalingState" ? "have-local-offer" : null;
+        } });
+      }
+      const set = proto.setRemoteDescription;
+      proto.setRemoteDescription = function (d) {
+        this.held = true;
+        setTimeout(() => { this.late = true; this.dispatchEvent(new Event("signalingstatechange")); }, 3000);
+        return set.call(this, d);
+      };
+    });
+    watch(["lenta", slow.p], ["outra", peer.p]);
+    await connect(slow, peer, "lenta", "outra");
+    check("p2p: canal aberto antes de o navegador registrar a descrição não derruba a ligação",
+          await codeOf(slow.p, "outra") === await codeOf(peer.p, "lenta"));
+    await slow.ctx.close(); await peer.ctx.close();
+    watch();
+
     // inside another site's frame the page does not start
     const fr = await page();
-    await fr.p.goto(origin + "/p2p/style.css");
+    await fr.p.goto(`${origin}/p2p/${assets()}/style.css`);
     await fr.p.evaluate((src) => { const i = document.createElement("iframe"); i.src = src; document.body.append(i); }, origin + "/p2p/");
     const inner = fr.p.frameLocator("iframe");
     await inner.locator("#status", { hasText: "dentro de outro site" }).waitFor({ timeout: 10000 });
