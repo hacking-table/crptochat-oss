@@ -182,7 +182,9 @@ try {
   };
   const up = await peerSays((m) => m.online);
   check("cliente de terminal no ar, com o ML-KEM do OpenSSL", !!up && up.openssl, up ? "" : peerErr.slice(-800));
-  await type("/query terminal"); await type("oi do navegador");
+  await type("/query terminal");
+  await until(p, /@terminal · conversa direta/, 30);       // what is typed goes to the window on screen
+  await type("oi do navegador");
   let turns = !!(await peerSays((m) => m.got === "oi do navegador"));
   for (let i = 0; i < 3 && turns; i++) {
     tellPeer({ to: "e2e_novo", send: `do terminal ${i}` });
