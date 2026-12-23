@@ -285,17 +285,21 @@ conversa continua enquanto houver duas pessoas.
 **Segurança:**
 
 - **Duas camadas de cifra.** Dentro do DTLS do WebRTC, a página cifra outra vez
-  (`p2p/crypto.js`), sem modo mais fraco: P-256 efêmero (WebCrypto) + ML-KEM-768
-  juntos por HKDF-SHA256, uma chave AES-256-GCM por mensagem numa cadeia HMAC que
+  (`p2p/crypto.js`), sem modo mais fraco: P-256 efêmero (WebCrypto) + um ML-KEM-768
+  em cada sentido, juntos por HKDF-SHA256, uma chave AES-256-GCM por mensagem numa cadeia HMAC que
   não volta, e mensagens completadas até múltiplos de 256 bytes, para o tamanho
   não dizer o que foi dito. Tráfego gravado hoje continua fechado se as curvas
   elípticas caírem (as duas partes teriam que cair).
+- **A chave se renova** a cada 50 mensagens ou 10 minutos (P-256 + ML-KEM-768 novos,
+  misturados à chave anterior): quem copiou o estado de um aparelho uma vez, e
+  depois só escuta, perde o acesso na renovação seguinte.
 - **Seis emojis por pessoa** (36 bits), para conferir por voz ou pessoalmente. Saem
   das chaves, de números aleatórios dos dois lados e dos certificados DTLS que cada
   lado vê (via `getRemoteCertificates()` onde existe). Quem oferece se compromete
   com a sua chave (um hash) antes de ver a do outro; por isso um código curto
   basta: quem está no meio não consegue procurar uma combinação que bata, tem uma
-  chance em 2^36 por conexão. *São diferentes* corta a ligação na hora. No grupo,
+  chance em 2^36 por conexão. As chaves ML-KEM dos dois lados entram nos emojis, então a
+  autenticação também é pós-quântica. *São diferentes* corta a ligação na hora. No grupo,
   quem apresentou os outros poderia se pôr no meio deles; os emojis denunciam.
 - Quem só repassa o handshake por dentro de um DTLS interceptado é cortado sem
   ninguém conferir nada: os certificados entram nas chaves.
@@ -304,9 +308,8 @@ conversa continua enquanto houver duas pessoas.
   cortada) só com endereços, credenciais ICE e fingerprint; quem recebe escreve o
   próprio SDP num molde fixo. Endereço de loopback, multicast ou nulo é recusado.
 - **O que isto não faz:** sem conferir os emojis, a primeira conexão vale tanto
-  quanto o caminho por onde os links passaram. A autenticação é clássica (P-256);
-  a parte pós-quântica protege o sigilo. Não há recuperação de um aparelho
-  comprometido no meio da conversa, nem defesa contra o próprio site servir um
+  quanto o caminho por onde os links passaram. Quem controla um aparelho durante a
+  conversa lê a conversa. Não há defesa contra o próprio site servir um
   JavaScript trocado (compare com o `SHA256SUMS` do build). O protocolo é próprio
   e não passou por auditoria externa.
 - **Seu IP vai para quem conversa com você** (é uma ligação direta). O STUN
@@ -341,7 +344,7 @@ conversa continua enquanto houver duas pessoas.
 `Referrer-Policy: no-referrer` e `X-Content-Type-Options: nosniff`.
 Funciona instalada como app (manifesto e ícones, gerados por `icons.py`).
 
-**Testes:** `node --test p2p-unit.mjs` (sem navegador: handshake, alguém no meio,
+**Testes:** `node --test p2p-unit.mjs` (sem navegador: handshake, renovação da chave, alguém no meio,
 um bit trocado em cada campo, repetição e reordenação, ML-KEM contra o OpenSSL, 20
 mil convites adulterados) e `p2p-e2e.mjs` (depois do build, e também dentro do
 `e2e.mjs`): conversa a dois, grupo de três, quem convidou sai e os outros seguem,
@@ -354,7 +357,8 @@ aleatórias, convite vencido e inválido.
 - Transferência P2P de arquivos e mensagens de voz não funcionam (precisam de
   socket e de ffmpeg); arquivos pelo servidor devem funcionar, mas não testei.
 - `/update` não se aplica: quem atualiza é o site.
-- Não testado em Safari/iOS de verdade, nem em Firefox.
+- Não testado em Safari/iOS de verdade. A página p2p é testada em Firefox e Chromium;
+  o cliente completo, só em Chromium.
 
 ## Próximos passos
 

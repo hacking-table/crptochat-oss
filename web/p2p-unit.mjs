@@ -61,8 +61,19 @@ test("trocar as chaves depois do compromisso é recusado", async () => {
   await assert.rejects(shake(...pair(), (m) => (m.t === "h3" ? { ...m, n: b64url(evil.nonce) } : m)), /compromisso/);
 });
 
+// The MACs would catch a swapped key too, but only while P-256 holds: the emoji must
+// cover every public value, the ML-KEM keys of both ends included.
+test("os emojis cobrem cada chave pública e cada número aleatório", async () => {
+  for (const f of ["e", "k", "n"]) {
+    const [I, R] = pair(), other = pair()[1], c = await I.start();
+    const h2 = await R.handshake(c), swapped = await other.handshake(c);
+    await R.handshake(await I.handshake({ ...h2, [f]: swapped[f] }));
+    assert.notDeepEqual(I.nextSas, R.nextSas, `trocar ${f} de quem responde não mudou os emojis`);
+  }
+});
+
 test("um bit trocado em qualquer campo do handshake derruba a ligação", async () => {
-  for (const [t, f] of ["h1 c", "h2 e", "h2 n", "h3 e", "h3 k", "h3 n", "h4 k", "h4 m", "h5 m"].map((x) => x.split(" "))) {
+  for (const [t, f] of ["h1 c", "h2 e", "h2 k", "h2 n", "h3 e", "h3 k", "h3 n", "h3 c", "h4 c", "h4 m", "h5 m"].map((x) => x.split(" "))) {
     for (const at of [0, 0.5, 0.99]) {
       await assert.rejects(shake(...pair(), (m) => {
         if (m.t !== t) return m;
@@ -85,7 +96,7 @@ test("handshake fora de ordem, repetido, malformado ou refletido é recusado", a
     await assert.rejects(J.handshake({ ...h2, e }));
   }
   const K = pair()[0]; await K.start();
-  await assert.rejects(K.handshake({ t: "h2", e: b64url(K.point), n: h2.n }), /refletida/);
+  await assert.rejects(K.handshake({ ...h2, e: b64url(K.point) }), /refletida/);
   await assert.rejects(I.seal({}), /não está pronta/);
 });
 
@@ -115,9 +126,9 @@ test("mensagem repetida, fora de ordem, perdida, alterada ou refletida não abre
   await assert.rejects(I.open(await I.seal({ n: 1 })));
 });
 
-// Both ends would agree just as well on a key without one of the two parts, so
+// Both ends would agree just as well on a key without one of its parts, so
 // nothing else here would notice.
-test("a chave leva os dois segredos: o P-256 e o ML-KEM", async (t) => {
+test("a chave leva os três segredos: o P-256 e um ML-KEM para cada lado", async (t) => {
   const subtle = globalThis.crypto.subtle, seen = { ecdh: [], hkdf: [] };
   const { importKey, deriveBits } = Object.getPrototypeOf(subtle);
   subtle.deriveBits = async function (alg, ...rest) {
@@ -130,16 +141,25 @@ test("a chave leva os dois segredos: o P-256 e o ML-KEM", async (t) => {
     return importKey.call(this, format, raw, alg, ...rest);
   };
   t.after(() => { delete subtle.deriveBits; delete subtle.importKey; });
-  const [I, R] = pair();
-  let kem;
+  const [I, R] = pair(), kem = {};
   await shake(I, R, (m) => {
-    if (m.t === "h4") kem = Buffer.from(ml_kem768.decapsulate(unb64url(m.k), I.kem.secretKey)).toString("hex");
+    if (m.t === "h3") kem.toR = Buffer.from(ml_kem768.decapsulate(unb64url(m.c), R.kem.secretKey)).toString("hex");
+    if (m.t === "h4") kem.toI = Buffer.from(ml_kem768.decapsulate(unb64url(m.c), I.kem.secretKey)).toString("hex");
     return m;
   });
-  assert.equal(kem.length, 64);
-  assert.notEqual(kem, "00".repeat(32));
-  assert.deepEqual(seen.hkdf, [seen.ecdh[0] + kem, seen.ecdh[0] + kem]);
+  assert.notEqual(kem.toR, kem.toI);
+  for (const k of Object.values(kem)) assert.ok(k.length === 64 && k !== "00".repeat(32));
+  assert.deepEqual(seen.hkdf, [seen.ecdh[0] + kem.toR + kem.toI, seen.ecdh[0] + kem.toR + kem.toI]);
   assert.equal(seen.ecdh[0], seen.ecdh[1]);
+  // and a renewal: the old root, a new P-256 secret, a new ML-KEM one
+  const hex = (b) => Buffer.from(b).toString("hex"), root = hex(I.root);
+  I.since = 0;
+  const k2 = await R.control(await I.renewal());
+  const fresh = hex(ml_kem768.decapsulate(unb64url(k2.c), I.kem.secretKey));
+  await I.control(k2);
+  assert.equal(seen.ecdh[2], seen.ecdh[3]);
+  assert.ok(!seen.ecdh.slice(0, 2).includes(seen.ecdh[2]));
+  assert.deepEqual(seen.hkdf.slice(2), [root + seen.ecdh[2] + fresh, root + seen.ecdh[2] + fresh]);
 });
 
 test("cada mensagem tem sua chave, e a anterior não fica guardada", async () => {
@@ -149,6 +169,72 @@ test("cada mensagem tem sua chave, e a anterior não fica guardada", async () =>
   assert.notDeepEqual(a, b);
   assert.ok(raw.every((v) => v === 0));
   assert.notDeepEqual(I.tx.raw, was);
+});
+
+test("a chave se renova durante a conversa, com mensagens cruzando no caminho", async () => {
+  const [I, R] = await shake(...pair()), gotI = [], gotR = [], roots = new Set();
+  const toI = [], toR = [];                       // what is in flight, in order
+  for (let i = 0; i < 400; i++) {
+    toR.push(await I.seal({ i }));
+    const renew = await I.renewal();
+    if (renew) toR.push(await I.seal(renew));
+    toI.push(await R.seal({ i }));
+    if (i % 3) continue;                          // several messages of delay each way
+    for (const [me, queue, back, got] of [[R, toR, toI, gotR], [I, toI, toR, gotI]]) {
+      for (const f of queue.splice(0)) {
+        const msg = await me.open(f), reply = await me.control(msg);
+        if (reply === undefined) got.push(msg.i); else if (reply) back.push(await me.seal(reply));
+      }
+    }
+    roots.add(b64url(I.root));
+  }
+  for (const f of toR.splice(0)) { const m = await R.open(f); if (await R.control(m) === undefined) gotR.push(m.i); }
+  assert.deepEqual(gotR, Array.from({ length: 400 }, (_, i) => i));
+  assert.deepEqual(gotI, Array.from({ length: gotI.length }, (_, i) => i));
+  assert.ok(roots.size > 8, String(roots.size));
+});
+
+test("quem copiou o estado do aparelho uma vez perde o acesso na renovação seguinte", async () => {
+  const [I, R] = await shake(...pair());
+  const thief = { raw: Uint8Array.from(I.tx.raw), n: I.tx.n, root: Uint8Array.from(I.root) };
+  // the thief walks the stolen chain as crypto.js does
+  const walk = async (frame) => {
+    const { subtle } = globalThis.crypto, k = await subtle.importKey("raw", thief.raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mk = await subtle.sign("HMAC", k, Uint8Array.of(1));
+    thief.raw = new Uint8Array(await subtle.sign("HMAC", k, Uint8Array.of(2)));
+    const iv = new Uint8Array(12); new DataView(iv.buffer).setUint32(8, thief.n++);
+    return subtle.decrypt({ name: "AES-GCM", iv, additionalData: new TextEncoder().encode("crptochat p2p v4 msg") },
+      await subtle.importKey("raw", mk, "AES-GCM", false, ["decrypt"]), frame);
+  };
+  const before = await I.seal({ s: 1 }); await R.open(before);
+  await walk(before);                              // it does read what comes right after the theft
+  I.since = 0;
+  const k1 = await I.seal(await I.renewal()); await walk(k1);
+  const k3 = await I.seal(await I.control(await I.open(await R.seal(await R.control(await R.open(k1))))));
+  await walk(k3); assert.equal(await R.control(await R.open(k3)), null);
+  const after = await I.seal({ s: 2 });
+  assert.deepEqual(await R.open(after), { s: 2 });
+  await assert.rejects(walk(after));
+  assert.notDeepEqual(I.root, thief.root);
+  assert.deepEqual(I.root, R.root);
+});
+
+test("troca de chave fora de hora, repetida ou malformada derruba a ligação", async () => {
+  const [I, R] = await shake(...pair());
+  for (const t of ["k1", "k2", "k3"]) await assert.rejects(I.control({ t }), /fora de ordem/);
+  for (const t of ["k2", "k3"]) await assert.rejects(R.control({ t }), /fora de ordem/);
+  R.since = 0;
+  assert.equal(await R.renewal(), null);           // only one end starts, so they never cross
+  assert.equal(await I.renewal(), null);           // not due yet
+  I.since = 0;
+  const k1 = await I.renewal();
+  assert.equal(await I.renewal(), null);           // one at a time
+  await assert.rejects(R.control({ ...k1, k: "AAAA" }), /inválido/);
+  const [I2, R2] = await shake(...pair()); I2.since = 0;
+  const first = await I2.renewal();
+  await R2.control(first);
+  await assert.rejects(R2.control(first), /fora de ordem/);
+  assert.equal(await I2.control({ t: "m", text: "k1" }), undefined);
 });
 
 test("o tamanho cifrado não diz o tamanho da mensagem", async () => {

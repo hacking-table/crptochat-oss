@@ -13,7 +13,7 @@
 
 import { b64url, unb64url } from "./crypto.js";
 
-export const VERSION = 3;
+export const VERSION = 4;
 export const MAX_CODE = 1200;             // characters
 export const MAX_CANDIDATES = 12;
 export const isId = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{12}$/.test(v);   // a RegExp alone takes ["…"] too

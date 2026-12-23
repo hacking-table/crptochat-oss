@@ -6,7 +6,7 @@
 // No STUN in the test: the two browsers are on this machine and connect over
 // their host candidates. Chromium normally hides local addresses behind mDNS
 // names, which do not resolve in CI containers; that is turned off here only.
-import { chromium, devices } from "playwright";
+import { chromium, devices, firefox } from "playwright";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -62,7 +62,7 @@ export async function p2pChecks({ origin, check }) {
     members: [...document.querySelectorAll("#members li")].slice(0, 4).map((li) => li.textContent),
     log: document.querySelector("#log").textContent.slice(-200),
   })).catch((e) => String(e));
-  // three independent parts, at the same time: most of the time goes in waiting for
+  // independent parts, at the same time: most of the time goes in waiting for
   // real timeouts. `pages`: the pages of the current step, whose state is reported
   // if it times out
   const conversation = async () => {
@@ -75,8 +75,8 @@ export async function p2pChecks({ origin, check }) {
     const pages_ = files.filter((f) => /\.(html|js|css)$/.test(f));
     const code = pages_.reduce((n, f) => n + fs.statSync(path.join(DIST, "p2p", f)).size, 0);
     const sent = pages_.reduce((n, f) => n + zlib.gzipSync(fs.readFileSync(path.join(DIST, "p2p", f))).length, 0);
-    check("p2p: página leve (HTML+JS+CSS < 100 KB, < 40 KB comprimida, sem Python)",
-          code < 100000 && sent < 40000 && !files.some((f) => /wasm|zip/.test(f)), `${code} bytes, ${sent} comprimida`);
+    check("p2p: página leve (HTML+JS+CSS < 110 KB, < 40 KB comprimida, sem Python)",
+          code < 110000 && sent < 40000 && !files.some((f) => /wasm|zip/.test(f)), `${code} bytes, ${sent} comprimida`);
     const manifest = JSON.parse(fs.readFileSync(path.join(DIST, "p2p", "manifest.webmanifest"), "utf8"));
     const iconsOk = manifest.icons.every((i) => {
       const png = fs.readFileSync(path.join(DIST, "p2p", i.src));
@@ -373,6 +373,20 @@ export async function p2pChecks({ origin, check }) {
     await slow.ctx.close(); await peer.ctx.close();
     watch();
 
+    // the screen stays on while there is an invite or a conversation
+    const lit = await page();
+    await lit.ctx.addInitScript(() => {
+      window.locks = [];
+      navigator.wakeLock.request = async () => { const l = { released: false, release: async () => { l.released = true; } }; window.locks.push(l); return l; };
+    });
+    await lit.p.goto(origin + "/p2p/");
+    await lit.p.waitForTimeout(2500);
+    const idle = await lit.p.evaluate(() => window.locks.length);
+    await lit.p.click("#make");
+    await lit.p.waitForFunction(() => window.locks.length === 1 && !window.locks[0].released, null, { timeout: 10000 });
+    check("p2p: a tela do celular fica acesa só enquanto há convite ou conversa", idle === 0);
+    await lit.ctx.close();
+
     // inside another site's frame the page does not start
     const fr = await page();
     await fr.p.goto(`${origin}/p2p/${assets()}/style.css`);
@@ -415,6 +429,35 @@ export async function p2pChecks({ origin, check }) {
     await e.ctx.close();
   };
 
+  // Firefox with Chromium, each inviting the other. Needed in CI; skipped, and said so,
+  // where Playwright's Firefox is not installed.
+  const otherBrowser = async (watch) => {
+    let fox;
+    try {
+      fox = await firefox.launch({ firefoxUserPrefs: { "media.peerconnection.ice.obfuscate_host_addresses": false } });
+    } catch (err) {
+      if (process.env.CI) throw err;
+      console.log("--   p2p: Firefox não instalado aqui, parte pulada (roda no CI)");
+      return;
+    }
+    try {
+      for (const foxInvites of [true, false]) {
+        const f = { p: await (await fox.newContext()).newPage() }, c = await page();
+        f.p.on("pageerror", (e) => check("p2p: sem erro na página (Firefox)", false, e.message));
+        const [host, guest] = foxInvites ? [f, c] : [c, f];
+        watch(["convida", host.p], ["aceita", guest.p]);
+        await connect(host, guest, "ana", "bia");
+        const same = await codeOf(host.p, "bia") === await codeOf(guest.p, "ana");
+        for (let i = 0; i < 60; i++) { await host.p.fill("#text", `m${i}.`); await host.p.press("#text", "Enter"); }   // past a key renewal
+        await guest.p.waitForFunction(() => document.querySelector("#log").textContent.includes("m59."), null, { timeout: 15000 });
+        await guest.p.fill("#text", "volta"); await guest.p.press("#text", "Enter");
+        await host.p.waitForFunction(() => document.querySelector("#log").textContent.includes("bia: volta"), null, { timeout: 15000 });
+        check(`p2p: ${foxInvites ? "Firefox convida Chromium" : "Chromium convida Firefox"}: mesmos emojis, mensagens nos dois sentidos`, same);
+        await f.p.context().close(); await c.ctx.close();
+      }
+    } finally { await fox.close(); }
+  };
+
   const run = async (part) => {
     let pages = [];
     try { await part((...now) => { pages = now; }); } catch (err) {
@@ -424,7 +467,7 @@ export async function p2pChecks({ origin, check }) {
     }
   };
   try {
-    await Promise.all([conversation, hostileMember, attacksAndEdges].map(run));
+    await Promise.all([conversation, hostileMember, attacksAndEdges, otherBrowser].map(run));
   } finally {
     await browser.close();
   }

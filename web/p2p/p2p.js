@@ -151,6 +151,7 @@ function render() {
     li.dataset.id = id;
     li.append(el("span", "nick", nick));
     if (!l || !l.open) li.append(el("span", "off", " sem ligação direta"));
+    else if (l.pc.connectionState === "disconnected") li.append(el("span", "warn", " sem sinal, tentando de novo…"));
     else if (l.verified) li.append(el("span", "ok", " ✓ conferido"));
     else {
       pending++;
@@ -213,6 +214,8 @@ function sendTo(l, msg) {
   l.out = l.out.then(async () => {
     const frame = await l.session.seal(msg);
     if (l.dc.readyState === "open") l.dc.send(frame);
+    const renew = await l.session.renewal();
+    if (renew) l.dc.send(await l.session.seal(renew));
   }).catch(() => {});
 }
 
@@ -251,6 +254,7 @@ function addLink(id, pc, dc, via = "") {
   if (via) setTimeout(() => { if (!l.open) drop(id, l); }, LINK_TIMEOUT);
   pc.addEventListener("connectionstatechange", () => {
     if (pc.connectionState === "failed" || pc.connectionState === "closed") drop(id, l);
+    else if (l.open) render();                    // the signal went or came back
   });
   return l;
 }
@@ -307,6 +311,8 @@ async function receive(id, l, data) {
   if (typeof data === "string") throw new Error("mensagem sem cifra");
   const msg = await l.session.open(data);
   if (!msg || typeof msg.t !== "string") return;
+  const reply = await l.session.control(msg);     // the page's cipher renewing its key
+  if (reply !== undefined) { if (reply) sendTo(l, reply); return; }
   if (msg.t === "hi" && !l.open) {
     if (msg.id !== id) throw new Error("não é quem deveria ser");
     l.nick = nickFor(msg.nick, id);
@@ -402,6 +408,23 @@ $("send").addEventListener("submit", (ev) => {
   line("me", me.nick || "você", text);
   $("text").value = "";
 });
+
+// ------------------------------------------------------ the screen stays on
+
+// A phone that locks suspends the page, and the conversation (or the invite) dies
+// with it. While there is one, ask for the screen to stay on; the browser may refuse.
+let awake = null, asking = false;
+async function keepAwake() {
+  const want = !document.hidden && (links.size > 0 || invites.size > 0);
+  if (!navigator.wakeLock || asking) return;
+  asking = true;
+  try {
+    if (want && (!awake || awake.released)) awake = await navigator.wakeLock.request("screen");
+    else if (!want && awake) { await awake.release(); awake = null; }
+  } catch { /* low battery, or not allowed */ } finally { asking = false; }
+}
+setInterval(keepAwake, 2000);
+document.addEventListener("visibilitychange", keepAwake);
 
 // ---------------------------------------------------------- leaving
 
