@@ -262,17 +262,18 @@ já trata isso com os outros clientes.
 ## Conversa sem servidor (`p2p/`)
 
 Uma segunda página, separada do cliente acima: **sem Python, sem
-dependências, ~30 KB** de HTML, CSS e JavaScript (`p2p/`, publicada em
-`dist/p2p/`). Não fala com o servidor do crptochat nem com o protocolo dele:
+servidor de chat, ~35 KB comprimida** (HTML, CSS e JavaScript em `p2p/`,
+publicada em `dist/p2p/`). Não fala com o servidor do crptochat nem com o protocolo dele:
 é uma conversa direta entre navegadores, por WebRTC, combinada por links.
 
-**Como se usa:** quem começa clica em *Criar convite* e manda o link para
-alguém (por qualquer mensageiro). Quem recebe abre o link e manda de volta o
-link de resposta; quem convidou abre esse link (pode ser em outra aba: a aba
-do convite recebe por `BroadcastChannel`) e a conversa começa. Os links
-levam só a descrição da conexão (SDP comprimido, ~650 caracteres) no
-fragmento (`#`), que o navegador não manda para quem serve a página; a página
-apaga o fragmento da barra de endereço assim que o lê.
+**Como se usa:** quem começa diz se a outra pessoa está *na mesma rede* ou *em
+outro lugar, pela internet*, clica em *criar convite* e manda o link (ou mostra
+o QR code). Quem recebe abre, aceita e devolve o link de resposta; quem convidou
+abre esse link no mesmo navegador (a aba do convite recebe por
+`BroadcastChannel`) ou usa *colar resposta e conectar*. Pessoalmente, os dois
+passos funcionam só com a câmera do celular. O convite serve para uma pessoa e
+vale 1 hora. Os links vão no fragmento (`#`), que o navegador não manda para
+quem serve a página; a página o apaga da barra de endereço assim que o lê.
 
 **Grupo:** qualquer pessoa da conversa pode convidar mais alguém (*convidar
 mais alguém*; um convite por pessoa). Quem entra é apresentado aos outros por
@@ -283,35 +284,56 @@ conversa continua enquanto houver duas pessoas.
 
 **Segurança:**
 
-- O conteúdo vai cifrado pelo DTLS do WebRTC, ponta a ponta entre cada par.
-- **Código de segurança por pessoa:** SHA-256 das duas impressões digitais
-  DTLS, mostrado como 6 grupos de 5 dígitos ao lado de cada nome. Vem dos
-  certificados que o DTLS de fato usou (o da página, e o que o outro lado
-  apresentou na conexão, via `getRemoteCertificates()`), não do que o SDP
-  declara; onde o navegador não mostra o certificado remoto, vem do SDP. Um
-  SDP com dois fingerprints diferentes é recusado. Confiram
-  por outro canal (voz, pessoalmente): se bater, ninguém está no meio daquela
-  ligação. No grupo isto importa mais: quem convida repassa a combinação entre
-  os outros e, se fosse malicioso, poderia se colocar no meio delas; o código
-  de cada par denuncia isso.
+- **Duas camadas de cifra.** Dentro do DTLS do WebRTC, a página cifra outra vez
+  (`p2p/crypto.js`), sem modo mais fraco: P-256 efêmero (WebCrypto) + ML-KEM-768
+  juntos por HKDF-SHA256, uma chave AES-256-GCM por mensagem numa cadeia HMAC que
+  não volta, e mensagens completadas até múltiplos de 256 bytes, para o tamanho
+  não dizer o que foi dito. Tráfego gravado hoje continua fechado se as curvas
+  elípticas caírem (as duas partes teriam que cair).
+- **Seis emojis por pessoa** (36 bits), para conferir por voz ou pessoalmente. Saem
+  das chaves, de números aleatórios dos dois lados e dos certificados DTLS que cada
+  lado vê (via `getRemoteCertificates()` onde existe). Quem oferece se compromete
+  com a sua chave (um hash) antes de ver a do outro; por isso um código curto
+  basta: quem está no meio não consegue procurar uma combinação que bata, tem uma
+  chance em 2^36 por conexão. *São diferentes* corta a ligação na hora. No grupo,
+  quem apresentou os outros poderia se pôr no meio deles; os emojis denunciam.
+- Quem só repassa o handshake por dentro de um DTLS interceptado é cortado sem
+  ninguém conferir nada: os certificados entram nas chaves.
+- **O SDP de um estranho não chega ao navegador** (`p2p/signal.js`). O link é um
+  formato binário curto (~160 a 300 caracteres, com verificação contra cópia
+  cortada) só com endereços, credenciais ICE e fingerprint; quem recebe escreve o
+  próprio SDP num molde fixo. Endereço de loopback, multicast ou nulo é recusado.
+- **O que isto não faz:** sem conferir os emojis, a primeira conexão vale tanto
+  quanto o caminho por onde os links passaram. A autenticação é clássica (P-256);
+  a parte pós-quântica protege o sigilo. Não há recuperação de um aparelho
+  comprometido no meio da conversa, nem defesa contra o próprio site servir um
+  JavaScript trocado (compare com o `SHA256SUMS` do build). O protocolo é próprio
+  e não passou por auditoria externa.
 - **Seu IP vai para quem conversa com você** (é uma ligação direta). O STUN
-  (`stun.l.google.com`) vem **desligado**: assim só funciona na mesma rede (ou
-  com IP acessível), e os links levam só endereços locais. Ligado, funciona
-  pela internet, mas **o seu IP público vai dentro do link do convite e da
+  (`stun.l.google.com`) vem **desligado** (*na mesma rede*): assim só funciona na
+  mesma rede (ou com IP acessível), e os links levam só endereços locais. Com *pela
+  internet*, funciona de longe, mas **o seu IP público vai dentro do link do convite e da
   resposta**, e qualquer um que vir o link o vê, não só quem foi convidado; o
   Google também vê o seu IP (não o conteúdo). Não há servidor TURN, então
   algumas redes (NAT simétrico, CGNAT) não conseguem se ligar.
 - CSP sem `connect-src` (nenhum `fetch`/WebSocket), sem `eval`, sem estilos ou
-  scripts inline; tudo o que vem de outra pessoa é mostrado como texto.
-- Limites contra quem entra para atrapalhar: tamanho de cada link, mensagem e
-  quadro; descompressão limitada (uma "bomba" de poucos KB que vira MB é
-  recusada); no máximo 24 nomes conhecidos, e nomes anunciados que não se
-  ligam em 30 s somem; apelidos e mensagens recebidos sem caracteres de
-  controle, de direção (bidi), isolamento, separadores de linha Unicode ou
-  invisíveis.
+  scripts inline, com Trusted Types; a página não roda dentro da moldura de outro
+  site; tudo o que vem de outra pessoa é mostrado como texto.
+- Limites contra quem entra para atrapalhar: tamanho de cada link e mensagem;
+  quem inunda é cortado; no máximo 24 nomes conhecidos, e nomes anunciados que não
+  se ligam em 30 s somem; nome repetido ganha um número (`ana (2)`); apelidos e
+  mensagens sem caracteres de controle, de direção (bidi) ou invisíveis; cada
+  mensagem fica numa linha só, sem corridas de espaços, e o que não cabe na
+  largura continua recuado (não dá para forjar a fala de outra pessoa).
+- Scripts e estilo ficam em `p2p/a/<hash>/`: o cache do navegador nunca mistura a
+  página de um build com o código de outro.
 - Nenhuma mensagem fica guardada: fechar a aba encerra a conversa. No
   `localStorage` do site ficam só `p2p.nick` (o último apelido usado) e
-  `p2p.stun` (a escolha do STUN).
+  `p2p.stun` (a escolha da rede). *Sair e apagar* avisa os outros e recarrega a
+  página, o que descarta as chaves e o texto.
+- Duas dependências chegam à página, com versão exata e hash no `package-lock.json`:
+  `@noble/post-quantum` (ML-KEM-768) e `uqr` (QR code). O `build.py` junta cada uma
+  num arquivo (`kem.js`, `qr.js`); o código da página é publicado como está escrito.
 
 **Para hospedar:** são arquivos estáticos; sirva `.webmanifest` como
 `application/manifest+json` e, se puder, mande também os cabeçalhos
@@ -319,11 +341,12 @@ conversa continua enquanto houver duas pessoas.
 `Referrer-Policy: no-referrer` e `X-Content-Type-Options: nosniff`.
 Funciona instalada como app (manifesto e ícones, gerados por `icons.py`).
 
-**Testes:** `p2p-e2e.mjs` (roda sozinho com `node p2p-e2e.mjs` depois do
-build, e também dentro do `e2e.mjs`): conversa a dois, grupo de três, quem
-convidou sai e os outros seguem, membro hostil anunciando 40 nomes falsos,
-bomba de descompressão, 200 respostas aleatórias ou adulteradas, link colado
-à mão, convite vencido e convite inválido.
+**Testes:** `node --test p2p-unit.mjs` (sem navegador: handshake, alguém no meio,
+um bit trocado em cada campo, repetição e reordenação, ML-KEM contra o OpenSSL, 20
+mil convites adulterados) e `p2p-e2e.mjs` (depois do build, e também dentro do
+`e2e.mjs`): conversa a dois, grupo de três, quem convidou sai e os outros seguem,
+membro hostil, mensagem sem cifra, inundação, emojis diferentes, 200 respostas
+aleatórias, convite vencido e inválido.
 
 ## Limitações conhecidas
 
