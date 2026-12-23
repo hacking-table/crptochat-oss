@@ -37,11 +37,11 @@ jobs:
       # npm packages (build and test, plus the two bundled into p2p/), audited like pip-audit does for Python
       - name: Auditoria das dependências npm
         run: cd web && npm audit --package-lock-only --audit-level=moderate
-      - name: crptochat (o servidor do teste ponta a ponta) e o Chromium do Playwright
+      - name: crptochat (o servidor do teste ponta a ponta) e os navegadores do Playwright
         run: |
           pip install --require-hashes -r requirements/web.txt
           pip install --no-deps -e .
-          cd web && npx --no-install playwright install --with-deps chromium
+          cd web && npx --no-install playwright install --with-deps chromium firefox
       - name: Cifra e formato dos links da página p2p (no Node, sem navegador)
         run: node --test web/p2p-unit.mjs
       - name: Build

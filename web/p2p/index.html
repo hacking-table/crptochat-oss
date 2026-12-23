@@ -130,8 +130,8 @@
     <p class="hint">Não há servidor de chat: o convite e a resposta carregam os dados para os dois navegadores se
       encontrarem, e a conversa vai direto entre eles por WebRTC. Fechar a página encerra a conversa.</p>
     <p class="hint"><b>Cifra em duas camadas.</b> A conexão já é cifrada pelo navegador (DTLS). Dentro dela, a
-      página cifra outra vez, com uma chave combinada por P-256 e ML-KEM-768 (pós-quântica) e trocada a cada
-      mensagem (AES-256-GCM). O tamanho das mensagens é disfarçado.</p>
+      página cifra outra vez, com uma chave combinada por P-256 e ML-KEM-768 (pós-quântica), diferente a cada
+      mensagem (AES-256-GCM) e renovada durante a conversa. O tamanho das mensagens é disfarçado.</p>
     <p class="hint"><b>Os seis emojis.</b> Quem trocar o convite e a resposta no caminho consegue ficar no meio,
       com qualquer cifra. Os emojis denunciam isso: só são iguais nos dois lados se não há ninguém entre vocês.
       Quem tentar acertar por sorte tem uma chance em 68 bilhões por conexão.</p>

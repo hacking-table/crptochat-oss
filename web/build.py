@@ -13,7 +13,7 @@ Every zip is deterministic (fixed dates and order, hash-based .pyc), so the
 same commit builds the same bytes. dist/SHA256SUMS lists every file, for
 comparing what a host serves with what was built.
 
-dist/p2p/ is a separate, light page (under 100 KB of plain JavaScript, no Python):
+dist/p2p/ is a separate, light page (about 100 KB of plain JavaScript, no Python):
 a conversation straight between two browsers, by invite, with no chat server.
 """
 
