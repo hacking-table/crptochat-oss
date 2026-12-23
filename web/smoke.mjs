@@ -60,6 +60,52 @@ made = keys.create_key("smoke", "senha-do-smoke")
 assert keys.check_passphrase("smoke", "senha-do-smoke") == made
 keys.export_key("smoke")[:12]`);
 
+// 2b. the post-quantum layer: Pyodide's OpenSSL has no ML-KEM, kem.js gives it.
+// A KEM that is wrong must not go in; the right one runs the real protocol.
+const { ml_kem768 } = await import(dist + "kem.js");
+const wrong = (change) => ({ ...ml_kem768, ...change });
+py.globals.set("kem", ml_kem768);
+py.globals.set("bad_kems", [
+  wrong({ encapsulate: (pk) => ml_kem768.encapsulate(pk) }),        // not the known secret
+  wrong({ decapsulate: () => new Uint8Array(32) }),
+  wrong({ keygen: () => ml_kem768.keygen() }),
+]);
+run("camada pós-quântica no navegador", `
+import os, time
+from crptochat import crypto
+from crptoweb import pq
+assert not crypto.HAS_MLKEM, "o OpenSSL do Pyodide já tem ML-KEM: o kem.js pode sair"
+refused = 0
+for bad in bad_kems:
+    try:
+        pq.install(bad)
+    except RuntimeError:
+        refused += 1
+assert refused == 3 and not crypto.HAS_MLKEM, refused
+pq.install(kem)
+assert crypto.HAS_MLKEM
+try:
+    crypto.kem_encap(b"\\xff" * crypto.KEM_PUB)
+except crypto.CryptoError:
+    pass
+else:
+    raise AssertionError("aceitou uma chave pública inválida")
+ia, ib = os.urandom(32), os.urandom(32)
+da, db = crypto.x_generate(), crypto.x_generate()
+ka, kb = crypto.kem_generate(), crypto.kem_generate()
+root = crypto.pair_key(da, crypto.x_pub(db), ia, ib)
+a = crypto.DoubleRatchet(root, ia, ib, da, crypto.x_pub(db), ka, crypto.kem_pub(kb))
+b = crypto.DoubleRatchet(root, ib, ia, db, crypto.x_pub(da), kb, crypto.kem_pub(ka))
+if a.send_ct is None:
+    a, b = b, a
+for i in range(3):
+    assert b.decrypt(a.encrypt(b"oi", b"x"), b"x") == b"oi" and a.decrypt(b.encrypt(b"oi", b"y"), b"y") == b"oi"
+assert all(r.pq_sent and r.pq_received for r in (a, b))
+t = time.time()
+for _ in range(20):
+    k = crypto.kem_generate(); s, ct = crypto.kem_encap(crypto.kem_pub(k)); assert crypto.kem_decap(k, ct) == s
+f"ML-KEM-768 pelo kem.js, {(time.time() - t) * 50:.1f} ms por troca (gerar, encapsular, abrir)"`);
+
 // 3. the zips fetched while the person types: rest of the stdlib and Pygments
 for (const name of ["stdlib-rest.zip", "later.zip"]) py.FS.writeFile("/lib/" + name, gz(name + ".gz"));
 run("stdlib restante e pygments", `
