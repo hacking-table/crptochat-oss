@@ -62,6 +62,14 @@ def _load_mlkem():
 _mlkem = _load_mlkem()
 HAS_MLKEM = _mlkem is not None
 
+
+def use_mlkem(provider) -> None:
+    """Another ML-KEM-768 with the interface of `cryptography`'s mlkem module, where
+    that one does not work (the browser: web/py/crptoweb/pq.py)."""
+    global _mlkem, HAS_MLKEM
+    _mlkem, HAS_MLKEM = provider, True
+
+
 SCRYPT_N = 2 ** 15
 PAD_BLOCK = 64
 ZERO_NONCE = b"\x00" * 12

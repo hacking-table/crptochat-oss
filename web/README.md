@@ -19,6 +19,7 @@ xterm.js e a conexão com o servidor usa a entrada WebSocket
 | Python pré-compilado (bytecode) | `py/` no `dist/`, gerado por `precompile.mjs` |
 | Terminal na página | `vendor/xterm/` (xterm.js 6) |
 | Driver do Textual para o xterm.js | `py/crptoweb/driver.py` |
+| ML-KEM-768 (camada pós-quântica) | `kem.js` no `dist/`, `py/crptoweb/pq.py` |
 | Conexão por WebSocket no lugar do TCP | `py/crptoweb/net.py` |
 | Login (abre ou cria a chave) e início | `py/crptoweb/boot.py`, `src/main.js` |
 | Chaves e preferências | IndexedDB (sistema de arquivos `/data` do Pyodide, sincronizado a cada 3 s e ao sair) |
@@ -211,7 +212,7 @@ Para iterar sem esperar pela pré-compilação (muda `.py`, roda de novo), use o
 build de desenvolvimento:
 
 ```sh
-python3 web/build_dev.py             # gera web/dist-dev/, sem Node e sem precompile.mjs
+python3 web/build_dev.py             # gera web/dist-dev/, sem precompile.mjs (precisa do npm ci)
 python3 -m http.server 8124 --bind 127.0.0.1 --directory web/dist-dev
 ```
 
@@ -252,12 +253,22 @@ crptochat e do Textual):
 | imports | ~10 s | ~2,2 s (bytecode pronto) |
 | pacotes | 2,9 s | 1,0 s (só o `cryptography`; o resto vem no `site.zip.gz`) |
 
-Achado que virou correção no cliente principal: o `cryptography` do Pyodide
-tem o módulo ML-KEM, mas o OpenSSL dele não tem o algoritmo. O
-`crypto.HAS_MLKEM` agora testa gerando uma chave, não só importando. No
-navegador, por enquanto, **não há a camada pós-quântica** (fica só o X25519,
-como nos clientes com `cryptography` < 47). A negociação de capacidades (`pq`)
-já trata isso com os outros clientes.
+## Camada pós-quântica
+
+O `cryptography` do Pyodide tem o módulo ML-KEM, mas o OpenSSL dele não tem o
+algoritmo. A página traz o ML-KEM-768 do `@noble/post-quantum` (`kem.js`, o mesmo da
+página p2p, 18 KB) e o `py/crptoweb/pq.py` o entrega ao cliente com a interface do
+`cryptography`. O protocolo é o mesmo do terminal: as conversas diretas e os recados
+offline entre navegador e terminal saem protegidos sem ninguém atualizar nada.
+
+- **Sem ele o chat não abre.** Se o `kem.js` não carregar, ou não passar num teste de
+  resposta conhecida (FIPS 203) antes de conectar, a página avisa e para, em vez de
+  seguir só com o X25519.
+- O custo é pequeno: ~2 ms por troca de chaves num computador, e só acontece no começo
+  de cada conversa e a cada pacote de recados.
+- JavaScript não garante tempo constante como o OpenSSL. O segredo dele entra junto
+  com o do X25519, nunca no lugar: uma falha aqui não deixa a conversa pior do que
+  estava sem a camada.
 
 ## Conversa sem servidor (`p2p/`)
 
@@ -335,7 +346,7 @@ conversa continua enquanto houver duas pessoas.
   `p2p.stun` (a escolha da rede). *Sair e apagar* avisa os outros e recarrega a
   página, o que descarta as chaves e o texto.
 - Duas dependências chegam à página, com versão exata e hash no `package-lock.json`:
-  `@noble/post-quantum` (ML-KEM-768) e `uqr` (QR code). O `build.py` junta cada uma
+  `@noble/post-quantum` (ML-KEM-768; também usado pelo chat) e `uqr` (QR code). O `build.py` junta cada uma
   num arquivo (`kem.js`, `qr.js`); o código da página é publicado como está escrito.
 
 **Para hospedar:** são arquivos estáticos; sirva `.webmanifest` como
@@ -353,7 +364,6 @@ aleatórias, convite vencido e inválido.
 
 ## Limitações conhecidas
 
-- Sem camada pós-quântica (acima).
 - Transferência P2P de arquivos e mensagens de voz não funcionam (precisam de
   socket e de ffmpeg); arquivos pelo servidor devem funcionar, mas não testei.
 - `/update` não se aplica: quem atualiza é o site.

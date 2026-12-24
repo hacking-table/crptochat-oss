@@ -45,13 +45,16 @@ def prepare() -> None:
 
 
 async def start(terminal, url: str, nick: str, passphrase: str, guest: bool = False,
-                sensitive: bool = False) -> str:
+                sensitive: bool = False, kem=None) -> str:
     """Runs the chat until it ends; returns why it ended (for the page).
 
     ``sensitive`` is the web page's optional 'modo sensível': keep fewer
-    decrypted lines and wipe the screen when the tab is left.
+    decrypted lines and wipe the screen when the tab is left. ``kem`` is the page's
+    ML-KEM-768 (kem.js); without one that works the chat does not start.
     """
     prepare()
+    from . import pq
+    pq.install(kem)
     # Read by crptochat.tui when a Buffer/ChatLog is created, so setting it here
     # (before ChatApp) is enough. The page imports tui only now, together with
     # the driver and the rest of Textual.

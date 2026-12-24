@@ -12,9 +12,9 @@ name: web
 # build made elsewhere with the same versions; see web/README.md.
 on:
   push:
-    paths: ["web/**", "crptochat/**", "tests/**", ".github/workflows/web.yml"]
+    paths: ["web/**", "crptochat/**", "tests/**", "requirements/**", ".github/workflows/web.yml"]
   pull_request:
-    paths: ["web/**", "crptochat/**", "tests/**", ".github/workflows/web.yml"]
+    paths: ["web/**", "crptochat/**", "tests/**", "requirements/**", ".github/workflows/web.yml"]
 permissions:
   contents: read
 jobs:

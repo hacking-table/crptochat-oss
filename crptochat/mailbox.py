@@ -115,6 +115,11 @@ class PreKeyStore:
         sig = crypto.sign(self.identity.key, crypto.spk_message(self.identity.nick, spk["id"], pub))
         return spk["id"], pub, sig
 
+    def owns(self, spk: bytes) -> bool:
+        """Is this signed prekey (public) one of this installation's?"""
+        return any(known and crypto.x_pub(crypto.x_from_private(b64d(known["priv"]))) == spk
+                   for known in [self.data["spk"]] + self.data["old"])
+
     def kem_prekey(self) -> tuple[bytes, bytes] | None:
         """(ML-KEM public key, signature) that goes with the current signed prekey."""
         spk = self.data["spk"]
@@ -192,14 +197,20 @@ class Mailbox:
         status = await self.client.request({"t": "prekey_status"})
         rotated = store.rotate()
         req: dict = {"t": "prekeys"}
-        if rotated or status.get("spk_id") != store.data["spk"]["id"] or (
+        have = int(status.get("opks") or 0)
+        # Another installation of this nick (another computer, a browser, a backup
+        # restored) published last: its one-time keys go, or mail sealed to them would
+        # be lost. An older server does not say whose they are ("spk") nor drops them.
+        moved = bool(status.get("spk")) and not store.owns(b64d(status["spk"], 32))
+        if moved:
+            req["reset"], have = True, 0
+        if rotated or moved or status.get("spk_id") != store.data["spk"]["id"] or (
                 store.kem_prekey() and not status.get("kem")):
             spk_id, pub, sig = store.signed_prekey()
             req.update(spk_id=spk_id, spk=b64e(pub), spk_sig=b64e(sig))
             kem = store.kem_prekey()
             if kem:
                 req.update(kem=b64e(kem[0]), kem_sig=b64e(kem[1]))
-        have = int(status.get("opks") or 0)
         if status.get("spk_id") is None or have < OPK_LOW:
             req["opks"] = store.new_onetime(OPK_TARGET - have)
         if len(req) > 1:

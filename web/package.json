@@ -1,7 +1,7 @@
 {
   "name": "crptochat-web-build",
   "private": true,
-  "description": "Build/test only: ws lets precompile.mjs run Pyodide under Node; playwright drives e2e.mjs. Only @noble/post-quantum and uqr reach a page (p2p/), bundled by esbuild.",
+  "description": "Build/test only: ws lets precompile.mjs run Pyodide under Node; playwright drives e2e.mjs. Only @noble/post-quantum (the chat and p2p/) and uqr (p2p/) reach a page, bundled by esbuild.",
   "type": "module",
   "dependencies": {
     "ws": "8.23.0"

@@ -54,6 +54,16 @@ def app_zip(path: str) -> None:
                 zf.writestr(info, fh.read())
 
 
+def bundle(name: str, out_dir: str) -> None:
+    """web/p2p/<name> and the pinned npm package it re-exports, as one plain file."""
+    subprocess.run(["node", os.path.join(HERE, "node_modules", "esbuild", "bin", "esbuild"),
+                    os.path.join(HERE, "p2p", name), "--bundle", "--minify", "--format=esm",
+                    "--target=es2022", "--legal-comments=inline", "--log-level=warning",
+                    f"--banner:js={P2P_LICENSES[name]}", "--allow-overwrite",
+                    "--outfile=" + os.path.join(out_dir, name)],
+                   check=True, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
 def main() -> int:
     if not os.path.isfile(os.path.join(HERE, "vendor", "manifest.json")):
         print("falta web/vendor/: rode antes python3 web/fetch_vendor.py", file=sys.stderr)
@@ -80,6 +90,7 @@ def main() -> int:
         tool = "precompile-browser.mjs" if os.environ.get("WEB_PRECOMPILE_BROWSER") else "precompile.mjs"
         subprocess.run(["node", os.path.join(HERE, tool), os.path.join(HERE, "vendor"), app,
                         os.path.join(stage, "py")], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        bundle("kem.js", stage)          # the chat's ML-KEM-768 too: Pyodide's OpenSSL has none
     except FileNotFoundError:
         print("o build precisa do Node 18+ (node no PATH)", file=sys.stderr)
         return 1
@@ -129,12 +140,7 @@ def main() -> int:
     # package-lock.json, become one plain file each: the page's own code stays as written
     try:
         for name in ("kem.js", "qr.js"):
-            subprocess.run(["node", os.path.join(HERE, "node_modules", "esbuild", "bin", "esbuild"),
-                            os.path.join(HERE, "p2p", name), "--bundle", "--minify", "--format=esm",
-                            "--target=es2022", "--legal-comments=inline", "--log-level=warning",
-                            f"--banner:js={P2P_LICENSES[name]}", "--allow-overwrite",
-                            "--outfile=" + os.path.join(parts, name)],
-                           check=True, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            bundle(name, parts)
     except subprocess.CalledProcessError as exc:
         sys.stderr.write(exc.stderr.decode(errors="replace")[-2000:])
         return 1

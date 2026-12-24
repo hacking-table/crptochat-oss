@@ -1688,9 +1688,10 @@ class Server:
             raise Refuse("denied", f"anônimos não usam {what}: registre um nickname")
 
     def _prekey_status(self, key: str) -> dict:
-        row = self.db.execute("SELECT spk_id, kem IS NOT NULL FROM prekeys WHERE nick_lower=?", (key,)).fetchone()
+        row = self.db.execute("SELECT spk_id, kem IS NOT NULL, spk FROM prekeys WHERE nick_lower=?", (key,)).fetchone()
         count = self.db.execute("SELECT COUNT(*) FROM onetime_keys WHERE nick_lower=?", (key,)).fetchone()[0]
-        return {"spk_id": row[0] if row else None, "opks": count, "kem": bool(row and row[1])}
+        return {"spk_id": row[0] if row else None, "opks": count, "kem": bool(row and row[1]),
+                "spk": b64e(bytes(row[2])) if row else None}
 
     def _op_prekey_status(self, sess: Session, msg: dict) -> dict:
         self._registered(sess, "caixa postal")
@@ -1724,6 +1725,10 @@ class Server:
                                 " VALUES (?,?,?,?,?,?,?)", (sess.key, spk_id, spk, sig, int(time.time()), kem, kem_sig))
         except ProtocolError:
             raise Refuse("bad_request", "prekeys inválidas")
+        if msg.get("reset") is True:
+            # the nick moved to another installation: nobody can open what would be
+            # sealed to the one-time keys the old one left here
+            self.db.execute("DELETE FROM onetime_keys WHERE nick_lower=?", (sess.key,))
         room = MAX_ONETIME_KEYS - self._prekey_status(sess.key)["opks"]
         for key_id, pub in parsed[:max(0, room)]:
             self.db.execute("INSERT OR IGNORE INTO onetime_keys VALUES (?,?,?)", (sess.key, key_id, pub))

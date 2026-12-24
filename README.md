@@ -1154,7 +1154,7 @@ também o único jeito de mandar arquivo para quem usa cliente antigo.
 | ChaCha20-Poly1305 | cifra autenticada de mensagens e arquivos |
 | HKDF-SHA256 / HMAC-SHA256 | derivação de chaves e ratchet |
 | scrypt (N=2¹⁵) | senha da identidade local e senha dos canais privados |
-| ML-KEM-768 (FIPS 203) | camada pós-quântica das diretas e da caixa postal, misturada ao X25519 (com `cryptography` 47+) |
+| ML-KEM-768 (FIPS 203) | camada pós-quântica das diretas e da caixa postal, misturada ao X25519 (com `cryptography` 47+; no navegador, `@noble/post-quantum`) |
 
 Tudo vem da biblioteca [`cryptography`](https://cryptography.io); nenhuma cifra caseira.
 
@@ -1342,8 +1342,9 @@ O que isso garante e o que não:
   que *alguém* deixou algo para aquele nick e quando. Ele também vê quem pediu
   o pacote de prekeys, o que no momento do envio indica o remetente.
 - **Uma instalação por nick**: as prekeys estão no disco de uma máquina. Se
-  o mesmo nick entrar de outra máquina, ela publica prekeys novas e a primeira
-  não abre o que foi selado para as dela.
+  o mesmo nick entrar de outra máquina, ela publica prekeys novas no lugar das
+  antigas (inclusive as de uso único) e a primeira não abre o que foi selado
+  para as dela.
 - Clientes até a 1.12 não publicam prekeys: para eles nada fica guardado e o
   remetente é avisado de que a pessoa está offline, como antes.
 
