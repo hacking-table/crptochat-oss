@@ -787,6 +787,8 @@ class ChatApp(App):
         self.autojoin = autojoin or []
         self.buffers: dict[str, Buffer] = {CONSOLE: Buffer(CONSOLE)}
         self.current = CONSOLE
+        self._opening: object | None = None      # a window being opened (see opening)
+        self._held: list[str] = []               # what was entered meanwhile
         self.state = "connecting"
         self.fatal: tuple[str, str] | None = None
         self._runner: asyncio.Task | None = None
@@ -1303,6 +1305,7 @@ class ChatApp(App):
             buf.unread = 0
             buf.alert = False
         self.mark = None
+        self._held.clear()
         if hasattr(self, "input"):
             self.input.value = ""
             self.input.sent.clear()
@@ -1783,8 +1786,38 @@ class ChatApp(App):
         self.input.remember(line)
         self.execute(line)
 
+    def opening(self, name: str, coro):
+        """Wraps what opens window ``name`` after asking the server. Until it answers the
+        old window is still on screen, and a line entered meanwhile is meant for the
+        new one: it waits (execute) and goes there. If the window does not open, the
+        line goes back to the box: it must never reach the old window, which may be
+        a public channel."""
+        self._opening = token = object()         # from now on, not from when the task starts
+
+        async def run():
+            try:
+                await coro
+            finally:
+                if self._opening is token:
+                    self._opening = None
+                    held, self._held = self._held, []
+                    if self.current.lower() == name.lower():
+                        for line in held:
+                            self.execute(line)
+                    elif held:
+                        self._give_back(name, held)
+        return run()
+
+    def _give_back(self, name: str, held: list[str]) -> None:
+        if not self.input.value:
+            self.input.value = held[0]
+        self.note(f"{name} não abriu: o que você digitou para lá não foi enviado (está na caixa de texto ou no ↑)", "warn")
+
     def execute(self, line: str) -> None:
         """Run a command line or send it as a message to the current window."""
+        if self._opening is not None and line.split(" ")[0].lower() not in ("/quit", "/exit", "/q"):
+            self._held.append(line)
+            return
         if line.startswith("/") and not line.startswith("//"):
             cmd, _, rest = line.partition(" ")
             handler = getattr(self, "cmd_" + cmd[1:].lower(), None)
@@ -1943,6 +1976,8 @@ class ChatApp(App):
         self.query_one("#transfer", Static).remove_class("active")
 
     async def start_recording(self) -> None:
+        if self._opening is not None:            # F2: the target would be the old window
+            raise ChatError("espere a conversa abrir antes de gravar")
         if self.buffers[self.current].kind == "sys":
             raise ChatError("abra um canal ou uma conversa direta antes de gravar")
         if self.voice_mask and not audio.can_mask():
@@ -2922,10 +2957,10 @@ class ChatApp(App):
             if parts[1].lower() not in ("privado", "private", "priv", "-p"):
                 raise ChatError("uso: /create #canal [privado [gerar]]")
             if len(parts) > 2 and parts[2].lower() in GENERATE:
-                return self._create_generated(chan)
-            self.ask_pass(f"defina a senha de {chan}", True, lambda pw: self.client.create(chan, pw))
+                return self.opening(chan, self._create_generated(chan))
+            self.ask_pass(f"defina a senha de {chan}", True, lambda pw: self.opening(chan, self.client.create(chan, pw)))
             return None
-        return self.client.create(chan)
+        return self.opening(chan, self.client.create(chan))
 
     async def _create_generated(self, chan: str) -> None:
         password = crypto.random_passphrase()
@@ -2941,7 +2976,7 @@ class ChatApp(App):
         try:
             await self.client.join(chan)
         except NeedPassphrase:
-            self.ask_pass(f"senha de {chan}", False, lambda pw: self.client.join(chan, pw))
+            self.ask_pass(f"senha de {chan}", False, lambda pw: self.opening(chan, self.client.join(chan, pw)))
 
     def cmd_join(self, rest: str):
         if not rest:
@@ -2951,7 +2986,7 @@ class ChatApp(App):
         if chan in self.buffers and self.client.channels.get(chan) and self.client.channels[chan].joined:
             self.switch(chan)
             return None
-        return self.do_join(chan)
+        return self.opening(chan, self.do_join(chan))
 
     cmd_j = cmd_join
 
@@ -2973,9 +3008,12 @@ class ChatApp(App):
             raise ChatError("uso: /msg nick texto")
         await self.client.send_dm(nick, text.strip())
 
-    async def cmd_query(self, rest: str):
+    def cmd_query(self, rest: str):
         if not valid_nick(rest):
             raise ChatError("uso: /query nick")
+        return self.opening("@" + rest, self._query(rest))
+
+    async def _query(self, rest: str) -> None:
         peer = await self.client.resolve(rest)
         self.buffer("@" + peer.nick)
         self.switch("@" + peer.nick)
