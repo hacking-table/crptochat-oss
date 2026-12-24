@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Build rápido para desenvolvimento em web/dist-dev/ (sem Node, sem pré-compilação).
+"""Build rápido para desenvolvimento em web/dist-dev/ (sem pré-compilação).
 
     python3 web/build_dev.py
     python3 -m http.server 8124 --bind 127.0.0.1 --directory web/dist-dev
 
-Serve para iterar no cliente web sem rodar o Node/precompile.mjs: o Python
+Serve para iterar no cliente web sem rodar o precompile.mjs: o Python
 chega em fonte, a stdlib vai inteira e o resultado é maior e mais lento que o
 build definitivo. Não é reprodutível e não deve ser publicado. O build de
 produção é web/build.py, em web/dist/; este script nunca apaga nem substitui
 essa pasta.
 
-Requer apenas web/vendor/ (python3 web/fetch_vendor.py, uma vez).
+Requer web/vendor/ (python3 web/fetch_vendor.py) e web/node_modules/ (cd web && npm ci),
+uma vez cada: o ML-KEM-768 da página (kem.js) vem de um pacote npm.
 """
 
 from __future__ import annotations
@@ -21,8 +22,11 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import zipfile
+
+from build import bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -103,6 +107,8 @@ def build_id(stage: str) -> tuple[str, list[str]]:
 
 
 def main() -> int:
+    if not os.path.isdir(os.path.join(HERE, "node_modules", "esbuild")):
+        fail("falta web/node_modules/: rode antes (cd web && npm ci)")
     site_zip, later_zip = source_zips()          # falha antes de apagar qualquer coisa
     if os.path.isdir(DEV):
         shutil.rmtree(DEV)                       # só web/dist-dev/, nunca web/dist/
@@ -110,6 +116,10 @@ def main() -> int:
     shutil.copytree(os.path.join(HERE, "src"), stage,
                     ignore=shutil.ignore_patterns("index.html", "sw.js"))
     shutil.copytree(os.path.join(HERE, "vendor"), os.path.join(stage, "vendor"))
+    try:
+        bundle("kem.js", stage)
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        fail(f"o kem.js não foi gerado (precisa do node no PATH): {exc}")
     py_dir = os.path.join(stage, "py")
     os.makedirs(py_dir, exist_ok=True)
     shutil.copy2(os.path.join(HERE, "vendor", "pyodide", "python_stdlib.zip"),

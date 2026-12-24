@@ -8,7 +8,7 @@
 // with the same key, accepted by the server.
 import { chromium } from "playwright";
 import { p2pChecks } from "./p2p-e2e.mjs";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -60,6 +60,25 @@ if (!/cliente web/.test(serverOut)) {          // no WebSocket entrance: nothing
   server.kill(); site.close();
   process.exit(1);
 }
+
+// a client like the terminal's, with OpenSSL's ML-KEM (e2e_peer.py)
+const peer = spawn(PY, [path.join(HERE, "e2e_peer.py"), serverOut.match(/escutando em \S+:(\d+)/)[1], "terminal"],
+                   { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CRPTOCHAT_HOME: path.join(TMP, "peer") } });
+let peerOut = "", peerErr = "";
+peer.stdout.on("data", (d) => (peerOut += d)); peer.stderr.on("data", (d) => (peerErr += d));
+const peerSays = async (test, secs = 30) => {
+  for (let i = 0; i < secs * 10; i++) {
+    const hit = peerOut.split("\n").slice(0, -1).map((l) => JSON.parse(l)).find(test);
+    if (hit) return hit;
+    await new Promise((ok) => setTimeout(ok, 100));
+  }
+  return null;
+};
+const tellPeer = (msg) => { peerOut = ""; peer.stdin.write(JSON.stringify(msg) + "\n"); };
+// what the server holds, read from its database
+const sql = (query) => JSON.parse(execFileSync(PY, ["-c",
+  "import json, sqlite3, sys; print(json.dumps(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()))",
+  path.join(TMP, "srv", "registry.db"), query], { encoding: "utf8" }));
 
 const browser = await chromium.launch();
 // The page no longer exposes the terminal object: read what xterm drew instead.
@@ -154,6 +173,57 @@ try {
   const invite = await until(p, /#servidor=ws:\/\/localhost:\d+/, 20);
   check("/convite no navegador: link com o servidor", !!invite && invite.includes(`${origin}/#servidor=ws://localhost:${wsPort}`),
         invite ? "" : (await termText(p)).split("\n").filter((l) => /convite|servidor=/.test(l)).join(" | "));
+
+  // 2g. post-quantum, with a terminal client: a few turns, and the root of both ends
+  // holds an ML-KEM secret each way (OpenSSL there, kem.js here)
+  const type = async (text) => {
+    await p.locator(".xterm-helper-textarea").focus();
+    await p.keyboard.type(text); await p.keyboard.press("Enter");
+  };
+  const up = await peerSays((m) => m.online);
+  check("cliente de terminal no ar, com o ML-KEM do OpenSSL", !!up && up.openssl, up ? "" : peerErr.slice(-800));
+  await type("/query terminal");
+  await until(p, /@terminal · conversa direta/, 30);       // what is typed goes to the window on screen
+  await type("oi do navegador");
+  let turns = !!(await peerSays((m) => m.got === "oi do navegador"));
+  for (let i = 0; i < 3 && turns; i++) {
+    tellPeer({ to: "e2e_novo", send: `do terminal ${i}` });
+    turns = !!(await until(p, new RegExp(`do terminal ${i}`), 20));
+    await type(`volta ${i}`);
+    turns = turns && !!(await peerSays((m) => m.got === `volta ${i}`));
+  }
+  tellPeer({ pq: "e2e_novo" });
+  const mixed = await peerSays((m) => "pq" in m);
+  check("navegador e terminal: conversa direta com ML-KEM-768 nos dois sentidos", turns && !!mixed && mixed.pq,
+        turns && mixed?.pq ? "" : `turnos ${turns}, ${JSON.stringify(mixed)}\n${await termText(p)}`);
+
+  // 2h. offline: sealed to the browser's ML-KEM prekey, and opened after a reload with
+  // the private part this browser kept
+  await p.waitForTimeout(4000);                    // the page saves /data every 3 s
+  await p.reload();
+  await p.waitForSelector("#go:not([disabled])", { timeout: 120000 });
+  tellPeer({ to: "e2e_novo", send: "recado selado" });
+  const left = await peerSays((m) => m.sent || m.error);
+  const [prekey, kind] = sql("SELECT (SELECT length(kem) FROM prekeys WHERE nick_lower='e2e_novo'), " +
+                              "(SELECT hex(substr(body, 1, 1)) FROM mailbox)");
+  check("recado offline selado com a prekey ML-KEM do navegador", !!left?.sent && prekey === 1184 && kind === "05",
+        JSON.stringify([left, prekey, kind]));
+  await p.fill("#url", `ws://localhost:${wsPort}`); await p.fill("#pass", "senha-do-e2e-1"); await p.click("#go");
+  await until(p, /conectado a .* como e2e_novo/, 60);
+  await type("/query terminal");
+  check("recado offline aberto depois de recarregar a página", !!(await until(p, /recado selado/, 60)));
+  await ctx.close();
+
+  // 2i. without the post-quantum layer the chat does not open; it does not go on weaker
+  ctx = await browser.newContext({ serviceWorkers: "block" });
+  p = await ctx.newPage();
+  await p.route((u) => u.pathname.endsWith("/kem.js"), (route) => route.abort("failed"));
+  await p.goto(origin + "/");
+  await p.waitForSelector("#go:not([disabled])", { timeout: 120000 });
+  await p.fill("#url", `ws://localhost:${wsPort}`); await p.fill("#nick", "e2e_semkem"); await p.check("#anon");
+  await p.click("#go");
+  await p.waitForFunction(() => document.querySelector("#status").classList.contains("err"), null, { timeout: 60000 });
+  check("sem o kem.js o chat não abre", await p.isVisible("#login") && !(await p.isVisible("#term")));
   await ctx.close();
 
   // 2e. an invite link fills the server field and says so, without connecting;
@@ -260,6 +330,7 @@ try {
   check("fluxo completo", false, String(err));
 } finally {
   await browser.close();
+  peer.kill();
   server.kill();
   site.close();
   otherSite.close();

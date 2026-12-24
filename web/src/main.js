@@ -20,7 +20,8 @@ const loadTerminal = () => {
     const retry = terminalRetries ? `?retry=${terminalRetries}` : "";
     terminalModule = Promise.all([
       import("./vendor/xterm/xterm.mjs" + retry), import("./vendor/xterm/addon-fit.mjs" + retry),
-    ]).then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }))
+      import("./kem.js" + retry),          // ML-KEM-768 (post-quantum layer), see crptoweb/pq.py
+    ]).then(([xterm, fit, kem]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon, kem: kem.ml_kem768 }))
       .catch((err) => { terminalModule = null; terminalRetries++; throw err; });
   }
   return terminalModule;
@@ -533,7 +534,7 @@ async function launch(py, url, nick, pass, anon, sensitive) {
     $("go").disabled = false;
     return;
   }
-  const [{ Terminal, FitAddon }] = parts;
+  const [{ Terminal, FitAddon, kem }] = parts;
   chatStarted = true;
   $("login").hidden = true; $("term").hidden = false; $("keys").hidden = false;
   const term = new Terminal({ fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace', fontSize: 14,
@@ -552,7 +553,7 @@ async function launch(py, url, nick, pass, anon, sensitive) {
   // The terminal handle stays local: window.crptoTerm exposed decrypted lines
   // in the xterm buffer/DOM to any script running in this page.
   try {
-    const why = await start(terminalBridge(term), url, nick, pass, anon, sensitive);
+    const why = await start(terminalBridge(term), url, nick, pass, anon, sensitive, kem);
     term.reset(); term.write("\r\n  " + why + "\r\n  recarregue a página para entrar de novo.\r\n");
   } catch (err) {
     term.write("\r\n\x1b[31m  " + String(err).split("\n").slice(-2).join(" ") + "\x1b[0m\r\n  recarregue a página para tentar de novo.\r\n");
