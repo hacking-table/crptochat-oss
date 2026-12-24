@@ -19,12 +19,15 @@ name: release-client
 on:
   push:
     branches: [main]
+    # What people write starts a release. The files Dependabot edits do not (this
+    # workflow, pyproject.toml, requirements/, web/package*.json): a merged update
+    # ships with the next release, or at once with "Run workflow".
     paths:
       - "crptochat/**"
       - "packaging/**"
       - "web/**"
-      - "pyproject.toml"
-      - ".github/workflows/release-client.yml"
+      - "!web/package.json"
+      - "!web/package-lock.json"
     tags:
       - "v*"
   workflow_dispatch:
