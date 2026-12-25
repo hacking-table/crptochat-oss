@@ -261,3 +261,146 @@ def test_the_menu_does_not_send_a_file_to_the_old_window(home):              # n
         gate.set()
         await until(pilot, lambda: app.current == "@bob")
     scenario(home, steps)
+
+
+class Slow:
+    """Holds the first two answers of one kind of request apart, in the order they were asked."""
+
+    def __init__(self, client, kind):
+        self.gates, request = [], client.request
+
+        async def held(msg, *args, **kw):
+            if msg["t"] != kind or len(self.gates) == 2:
+                return await request(msg, *args, **kw)
+            gate = asyncio.Event()
+            self.gates.append(gate)
+            try:
+                return await request(msg, *args, **kw)
+            finally:
+                await gate.wait()
+        client.request = held
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_the_same_window_asked_for_twice(home, first):      # noqa: F811
+    async def steps(pilot, app, bob, alice):
+        slow = Slow(app.client, "whois")
+        await type_line(pilot, "/query bob")
+        await type_line(pilot, "abandonada")
+        app.go("@alice")
+        await type_line(pilot, "/query bob")
+        await until(pilot, lambda: len(slow.gates) == 2)
+        slow.gates[first].set()
+        await until(pilot, lambda: app.current == "@bob")
+        app.go("@alice")
+        slow.gates[1 - first].set()
+        await until(pilot, lambda: not app._openings)
+        await pilot.pause(0.2)
+        assert app.current == "@alice"                      # the first answer does not steal the screen
+        await type_line(pilot, "só para alice")
+        await until(pilot, lambda: got(alice, "@neo") == ["só para alice"])
+        assert got(bob, "@neo") == []
+        assert not any("continua nesta janela" in line for line in lines(app, "@bob"))
+    two_people(home, steps)
+
+
+def test_going_back_by_hand_does_not_send_what_was_given_up(home):           # noqa: F811
+    async def steps(pilot, app, bob, alice):
+        app.buffer("@bob")
+        gate = slow_link(app.client)
+        await type_line(pilot, "/query bob")
+        await type_line(pilot, "abandonada")
+        app.go("@alice")
+        app.go("@bob")
+        gate.set()
+        await until(pilot, lambda: any("não foi enviado" in line for line in lines(app, "@bob")))
+        await pilot.pause(0.2)
+        assert got(bob, "@neo") == [] and "abandonada" in app.input.sent
+        assert not any("continua nesta janela" in line for line in lines(app, "@bob"))
+    two_people(home, steps)
+
+
+@pytest.mark.parametrize("menu", ["menu_invite", "menu_mod", "menu_policy", "menu_leave"])
+def test_a_channel_menu_does_not_act_on_the_window_being_opened(home, menu):  # noqa: F811
+    async def steps(pilot, app, bob):
+        await type_line(pilot, "/create #meu")
+        await until(pilot, lambda: app.current == "#meu")
+        await bob.join("#meu")
+        await bob.create("#outro")
+        gate = slow_link(app.client)
+        await type_line(pilot, "/join #outro")
+        app.run_cmd(getattr(app, menu)())
+        await until(pilot, lambda: app.in_dialog or app._opening.held
+                    or any("espere a conversa abrir" in line for line in lines(app, "#meu")))
+        assert not app.in_dialog and not app._opening.held
+        gate.set()
+        await until(pilot, lambda: app.current == "#outro")
+        await pilot.pause(0.2)
+        assert app.client.channels["#outro"].joined and app.client.channels["#meu"].joined
+    scenario(home, steps)
+
+
+def test_a_channel_menu_already_open_when_the_window_changes(home):          # noqa: F811
+    async def steps(pilot, app, bob):
+        await bob.create("#outro")
+        asked = []
+
+        async def pick(_title):
+            await app.client.join("#outro")                 # e.g. an autojoin that finished now
+            await until(pilot, lambda: app.current == "#outro")
+            return "bob"
+        app.pick_nick = pick
+        app.cmd_invite = asked.append
+        app.run_cmd(app.menu_invite())
+        await until(pilot, lambda: asked or "#outro" in app.buffers and any(
+            "a janela mudou" in line for line in lines(app, "#outro")))
+        assert asked == []
+    scenario(home, steps)
+
+
+def test_autojoin_of_a_private_channel_holds_what_is_typed(home):            # noqa: F811
+    async def steps(pilot, app, bob):
+        await bob.create("#cofre", "senha-do-cofre")
+        app.run_cmd(app.do_join("#cofre"))                  # as ev_status does
+        await until(pilot, lambda: isinstance(app.screen, PassScreen))
+        gate = slow_link(app.client)
+        app.screen.query_one("#p1", Input).value = "senha-do-cofre"
+        await pilot.press("enter")
+        await until(pilot, lambda: not app.in_dialog)
+        await type_line(pilot, "dentro do cofre")
+        assert app.current == "#publico"
+        gate.set()
+        await until(pilot, lambda: got(bob, "#cofre") == ["dentro do cofre"])
+        assert got(bob, "#publico") == []
+    scenario(home, steps)
+
+
+def test_giving_up_the_password_does_not_say_it_opened(home):                # noqa: F811
+    async def steps(pilot, app, bob, alice):
+        await bob.create("#cofre", "senha-do-cofre")
+        app.buffer("#cofre")
+        gate = slow_link(app.client)
+        await type_line(pilot, "/join #cofre")
+        app.go("@alice")
+        gate.set()
+        await until(pilot, lambda: isinstance(app.screen, PassScreen))
+        await pilot.press("escape")
+        await until(pilot, lambda: not app._openings)
+        await pilot.pause(0.2)
+        assert not any("abriu" in line for line in lines(app, "@alice"))
+    two_people(home, steps)
+
+
+def test_changing_window_while_a_channel_opens(home):       # noqa: F811
+    async def steps(pilot, app, bob, alice):
+        await bob.create("#outro")
+        gate = slow_link(app.client)
+        await type_line(pilot, "/join #outro")
+        await type_line(pilot, "para o outro")
+        app.go("@alice")
+        await type_line(pilot, "só para alice")
+        gate.set()
+        await until(pilot, lambda: got(alice, "@neo") == ["só para alice"] and "#outro" in app.buffers)
+        await pilot.pause(0.2)
+        assert app.current == "@alice" and got(bob, "#outro") == got(bob, "#publico") == []
+    two_people(home, steps)
