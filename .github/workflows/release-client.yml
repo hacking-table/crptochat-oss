@@ -72,8 +72,8 @@ jobs:
     name: build-${{ matrix.artifact }}
     needs: prepare
     runs-on: ${{ matrix.os }}
-    # Linux amd64 and arm64 are mandatory; macOS and Windows are best effort
-    # and never block the release.
+    # Linux amd64 and arm64 are mandatory; Windows and macOS (below) are best
+    # effort and never block the release.
     continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
@@ -87,9 +87,6 @@ jobs:
           - os: ubuntu-22.04-arm
             artifact: crptochat-linux-arm64
             optional: false
-          - os: macos-latest
-            artifact: crptochat-macos-arm64
-            optional: true
           - os: windows-latest
             artifact: crptochat-windows-amd64.exe
             optional: true
@@ -97,58 +94,99 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/build-client
         with:
-          python-version: "3.12"
+          artifact: ${{ matrix.artifact }}
+          built: ${{ needs.prepare.outputs.built }}
+          pubkey: ${{ needs.prepare.outputs.pubkey }}
 
-      - name: Instalar e empacotar
-        shell: bash
-        run: |
-          set -euo pipefail
-          # build identity: commit and time (crptochat --version, update checks),
-          # where to look for updates and which key must sign them
-          {
-            echo "COMMIT = \"${GITHUB_SHA::7}\""
-            echo "BUILT = ${{ needs.prepare.outputs.built }}"
-            echo "REPO = \"${CLIENT_REPO}\""
-            echo "UPDATE_URL = \"${CLIENT_UPDATE_URL}\""
-            echo "UPDATE_SOURCE = \"${CLIENT_UPDATE_SOURCE}\""
-            echo "PUBKEY = \"${{ needs.prepare.outputs.pubkey }}\""
-          } > crptochat/_build.py
-          # every package hash-locked (requirements/release.txt), setuptools
-          # (the build backend) included; then the project itself: a wheel
-          # built with that setuptools (no isolated, unhashed download), and
-          # installed from the local file, with nothing else resolved
-          pip install --require-hashes -r requirements/release.txt
-          pip wheel --no-deps --no-build-isolation -w wheelhouse .
-          pip install --no-deps wheelhouse/*.whl
-          pyinstaller --noconfirm --clean packaging/crptochat.spec
-          mkdir -p out
-          if [ -f dist/crptochat.exe ]; then
-            mv dist/crptochat.exe "out/${{ matrix.artifact }}"
-          else
-            mv dist/crptochat "out/${{ matrix.artifact }}"
-            chmod +x "out/${{ matrix.artifact }}"
-          fi
+  # GitHub cancels a job that waited 15 minutes without getting a machine, and
+  # macOS ones are often short. Each attempt starts only if no earlier one got a
+  # machine: a build that ran and failed is a real failure and is not repeated.
+  # "publish" waits for the last attempt, so the approval is asked for with the
+  # macOS binary ready, or after about an hour without a machine.
+  macos-1:
+    name: build-crptochat-macos-arm64
+    needs: prepare
+    runs-on: macos-latest
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.runner.outputs.started }}
+    steps:
+      - id: runner
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
 
-      # The binary must really work before it is published: it registers a
-      # nick on a throwaway server and another client decrypts its message.
-      - name: Testar o binário (Linux/macOS)
-        if: runner.os != 'Windows'
-        run: python packaging/smoke_binary.py "out/${{ matrix.artifact }}"
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Testar o binário (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: "\"out/${{ matrix.artifact }}\" --version"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/build-client
         with:
-          name: ${{ matrix.artifact }}
-          path: out/${{ matrix.artifact }}
-          if-no-files-found: error
+          artifact: crptochat-macos-arm64
+          built: ${{ needs.prepare.outputs.built }}
+          pubkey: ${{ needs.prepare.outputs.pubkey }}
+
+  macos-2:
+    name: build-crptochat-macos-arm64 (tentativa 2)
+    needs: [prepare, macos-1]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.macos-1.outputs.started != 'true' }}
+    runs-on: macos-latest
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.runner.outputs.started }}
+    steps:
+      - id: runner
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/build-client
+        with:
+          artifact: crptochat-macos-arm64
+          built: ${{ needs.prepare.outputs.built }}
+          pubkey: ${{ needs.prepare.outputs.pubkey }}
+
+  macos-3:
+    name: build-crptochat-macos-arm64 (tentativa 3)
+    needs: [prepare, macos-1, macos-2]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.macos-1.outputs.started != 'true' && needs.macos-2.outputs.started != 'true' }}
+    runs-on: macos-latest
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.runner.outputs.started }}
+    steps:
+      - id: runner
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/build-client
+        with:
+          artifact: crptochat-macos-arm64
+          built: ${{ needs.prepare.outputs.built }}
+          pubkey: ${{ needs.prepare.outputs.pubkey }}
+
+  macos-4:
+    name: build-crptochat-macos-arm64 (tentativa 4)
+    needs: [prepare, macos-1, macos-2, macos-3]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.macos-1.outputs.started != 'true' && needs.macos-2.outputs.started != 'true' && needs.macos-3.outputs.started != 'true' }}
+    runs-on: macos-latest
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.runner.outputs.started }}
+    steps:
+      - id: runner
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/build-client
+        with:
+          artifact: crptochat-macos-arm64
+          built: ${{ needs.prepare.outputs.built }}
+          pubkey: ${{ needs.prepare.outputs.pubkey }}
 
   build-web:
     name: build-web-dist
@@ -180,10 +218,15 @@ jobs:
 
   publish:
     name: publish-crptochat-client
-    needs: [prepare, build, build-web]
+    needs: [prepare, build, build-web, macos-1, macos-2, macos-3, macos-4]
     # Runs from main or a version tag only; a manual run on another branch
-    # just builds and tests the binaries.
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
+    # just builds and tests the binaries. The approval is not asked for when
+    # something mandatory failed. "build" may be "cancelled" when only Windows got
+    # no machine; the Linux files are checked again below, before signing.
+    if: >-
+      ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+      && needs.prepare.result == 'success' && needs.build.result != 'failure'
+      && needs.build-web.result == 'success' }}
     # signing key and release token live only in this environment, which
     # only main and v* tags can use and which waits for the maintainer's approval
     environment: release
