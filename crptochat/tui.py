@@ -505,7 +505,7 @@ class BufferList(Static):
         if 0 <= row < len(self.rows) and self.rows[row]:
             target = self.rows[row]
             if target in self.app.buffers:
-                self.app.switch(target)
+                self.app.go(target)
             else:  # a friend without an open conversation yet
                 self.app.execute("/query " + target[1:])
 
@@ -714,6 +714,14 @@ class SearchScreen(ModalScreen):
 
 # ---------------------------------------------------------------------- app
 
+class Opening:
+    """A window that was asked for and is not on screen yet (ChatApp.opening)."""
+
+    def __init__(self) -> None:
+        self.held: list[str] = []                # lines entered while waiting for it
+        self.left = False                        # the person went to another window
+
+
 class ChatApp(App):
     ENABLE_COMMAND_PALETTE = False
     TITLE = "crptochat"
@@ -787,8 +795,8 @@ class ChatApp(App):
         self.autojoin = autojoin or []
         self.buffers: dict[str, Buffer] = {CONSOLE: Buffer(CONSOLE)}
         self.current = CONSOLE
-        self._opening: object | None = None      # a window being opened (see opening)
-        self._held: list[str] = []               # what was entered meanwhile
+        self._opening: Opening | None = None     # the window being waited for (see opening)
+        self._openings: dict[str, Opening] = {}  # every one still being opened, by name
         self.state = "connecting"
         self.fatal: tuple[str, str] | None = None
         self._runner: asyncio.Task | None = None
@@ -1118,7 +1126,7 @@ class ChatApp(App):
         choice = await self.ask(ChoiceScreen("ir para qual janela?", [(None, items)], heading="JANELAS",
                                              start=self.current))
         if choice and choice in self.buffers:
-            self.switch(choice)
+            self.go(choice)
 
     def render_buffers(self) -> None:
         if self.narrow:
@@ -1265,6 +1273,14 @@ class ChatApp(App):
         self.flush_reads(name)
         self.input.focus()
 
+    def go(self, name: str) -> None:
+        """Switch because the person asked to. If another window was being opened, they
+        gave up waiting for it: from here on a line goes to the window on screen."""
+        if self._opening is not None and name in self.buffers and name != self.current:
+            self._opening.left = True
+            self._opening = None
+        self.switch(name)
+
     @property
     def in_dialog(self) -> bool:
         return isinstance(self.screen, ModalScreen)
@@ -1273,7 +1289,7 @@ class ChatApp(App):
         if self.in_dialog:
             return
         names = self.window_names()
-        self.switch(names[(names.index(self.current) + step) % len(names)])
+        self.go(names[(names.index(self.current) + step) % len(names)])
 
     def action_scroll(self, direction: int) -> None:
         if self.in_dialog:
@@ -1305,7 +1321,8 @@ class ChatApp(App):
             buf.unread = 0
             buf.alert = False
         self.mark = None
-        self._held.clear()
+        for op in self._openings.values():
+            op.held.clear()
         if hasattr(self, "input"):
             self.input.value = ""
             self.input.sent.clear()
@@ -1477,7 +1494,8 @@ class ChatApp(App):
                 else "mensagens anteriores não são recuperáveis")
         self.note(f"você entrou em {chan} · canal {kind} · {past}", "ok", chan)
         self.history_warning(chan)
-        if fresh:
+        op = self._openings.get(chan.lower())
+        if (fresh if op is None else not op.left):  # asked for: show it even if it existed
             self.switch(chan)
         else:
             self.refresh_all()
@@ -1791,32 +1809,47 @@ class ChatApp(App):
         old window is still on screen, and a line entered meanwhile is meant for the
         new one: it waits (execute) and goes there. If the window does not open, the
         line goes back to the box: it must never reach the old window, which may be
-        a public channel."""
-        self._opening = token = object()         # from now on, not from when the task starts
+        a public channel. If the person goes to another window meanwhile (go), the
+        wait is over: the new one opens in the background."""
+        if self._opening is not None:
+            self._opening.left = True
+        op = Opening()
+        self._opening = self._openings[name.lower()] = op    # from now on, not from when the task starts
 
         async def run():
+            opened = False
             try:
                 await coro
+                opened = name.lower() in {buf.lower() for buf in self.buffers}
             finally:
-                if self._opening is token:
+                if self._openings.get(name.lower()) is op:
+                    del self._openings[name.lower()]
+                if self._opening is op:
                     self._opening = None
-                    held, self._held = self._held, []
-                    if self.current.lower() == name.lower():
-                        for line in held:
-                            self.execute(line)
-                    elif held:
-                        self._give_back(name, held)
+                if self.current.lower() == name.lower() and self._opening is None:
+                    for line in op.held:
+                        self.execute(line)
+                elif op.left:
+                    if op.held:
+                        self.note(f"o que você digitou para {name} não foi enviado, porque você trocou de janela "
+                                  "(está no ↑)", "warn")
+                    if opened:
+                        self.note(f"{name} abriu; você continua nesta janela")
+                elif op.held:
+                    self._give_back(name, op.held)
         return run()
 
     def _give_back(self, name: str, held: list[str]) -> None:
+        where = "está no ↑"
         if not self.input.value:
             self.input.value = held[0]
-        self.note(f"{name} não abriu: o que você digitou para lá não foi enviado (está na caixa de texto ou no ↑)", "warn")
+            where = "está na caixa de texto" if len(held) == 1 else "a primeira linha está na caixa de texto, o resto no ↑"
+        self.note(f"{name} não abriu: o que você digitou para lá não foi enviado ({where})", "warn")
 
     def execute(self, line: str) -> None:
         """Run a command line or send it as a message to the current window."""
         if self._opening is not None and line.split(" ")[0].lower() not in ("/quit", "/exit", "/q"):
-            self._held.append(line)
+            self._opening.held.append(line)
             return
         if line.startswith("/") and not line.startswith("//"):
             cmd, _, rest = line.partition(" ")
@@ -1930,6 +1963,8 @@ class ChatApp(App):
             self.execute("/query " + nick)
 
     async def menu_send(self) -> None:
+        if self._opening is not None:            # the target would be the old window
+            raise ChatError("espere a conversa abrir antes de enviar o arquivo")
         if self.buffers[self.current].kind == "chan":
             target = self.current
         else:
@@ -2520,7 +2555,7 @@ class ChatApp(App):
         if self.current == buffer:
             self.refill()
         else:
-            self.switch(buffer)
+            self.go(buffer)
         self.mark = None                # highlighted until the window is redrawn
 
     async def search_flow(self, initial: str = "") -> None:
@@ -2976,7 +3011,9 @@ class ChatApp(App):
         try:
             await self.client.join(chan)
         except NeedPassphrase:
-            self.ask_pass(f"senha de {chan}", False, lambda pw: self.opening(chan, self.client.join(chan, pw)))
+            password = await self.ask(PassScreen(f"senha de {chan}"))    # still opening meanwhile
+            if password:
+                await self.client.join(chan, password)
 
     def cmd_join(self, rest: str):
         if not rest:
@@ -3015,10 +3052,13 @@ class ChatApp(App):
 
     async def _query(self, rest: str) -> None:
         peer = await self.client.resolve(rest)
-        self.buffer("@" + peer.nick)
-        self.switch("@" + peer.nick)
+        name = "@" + peer.nick
+        self.buffer(name)
+        op = self._openings.get(name.lower())
+        if op is None or not op.left:
+            self.switch(name)
         if not peer.dh:
-            self.note(f"{peer.nick} está offline; mensagens só são entregues com os dois online", "warn")
+            self.note(f"{peer.nick} está offline; mensagens só são entregues com os dois online", "warn", name)
 
     async def cmd_send(self, rest: str):
         try:
