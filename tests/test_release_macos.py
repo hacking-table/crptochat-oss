@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 yaml = pytest.importorskip("yaml")
-WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/release-client.yml"
-JOBS = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+GITHUB = Path(__file__).resolve().parent.parent / ".github"
+JOBS = yaml.safe_load((GITHUB / "workflows/release-client.yml").read_text(encoding="utf-8"))["jobs"]
 ATTEMPTS = [name for name in JOBS if name.startswith("macos-")]
 
 
@@ -41,6 +41,37 @@ def test_every_attempt_is_the_same_build_and_the_approval_waits_for_all():
     for name in ATTEMPTS:
         for key in ("runs-on", "continue-on-error", "outputs", "steps"):
             assert JOBS[name][key] == first[key]
-    assert first["steps"][0]["id"] == "runner"          # before anything that can fail
+    assert first["continue-on-error"] is True
+    assert first["outputs"] == {"started": "${{ steps.runner.outputs.started }}"}
+    # before anything that can fail
+    assert first["steps"][0] == {"id": "runner", "run": 'echo "started=true" >> "$GITHUB_OUTPUT"'}
     assert set(ATTEMPTS) <= set(JOBS["publish"]["needs"])
-    assert "!cancelled()" in JOBS["publish"]["if"] and JOBS["publish"]["environment"] == "release"
+    assert JOBS["publish"]["environment"] == "release"
+
+
+def test_the_approval_is_not_asked_for_when_something_mandatory_failed():
+    clauses = JOBS["publish"]["if"].removeprefix("${{").removesuffix("}}").strip().split(" && ")
+    assert clauses == [
+        "!cancelled()",
+        "(github.ref == 'refs/heads/main' || github.ref_type == 'tag')",
+        "needs.prepare.result == 'success'",
+        "needs.build.result != 'failure'",              # "cancelled": Windows, optional, got no machine
+        "needs.build-web.result == 'success'",
+    ]
+    assert {"prepare", "build", "build-web"} <= set(JOBS["publish"]["needs"])
+
+
+def test_every_platform_uses_the_same_pinned_action():
+    artifacts = {entry["artifact"] for entry in JOBS["build"]["strategy"]["matrix"]["include"]}
+    assert artifacts == {"crptochat-linux-amd64", "crptochat-linux-arm64", "crptochat-windows-amd64.exe"}
+    for name in ["build", *ATTEMPTS]:
+        step = JOBS[name]["steps"][-1]
+        assert step["uses"] == "./.github/actions/build-client"
+        assert set(step["with"]) == {"artifact", "built", "pubkey"}
+    action = yaml.safe_load((GITHUB / "actions/build-client/action.yml").read_text(encoding="utf-8"))
+    uses = [step["uses"] for step in action["runs"]["steps"] if "uses" in step]
+    assert uses and all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", name) for name in uses)
+    assert not any("${{" in step.get("run", "") for step in action["runs"]["steps"])    # values come through env
+    dependabot = yaml.safe_load((GITHUB / "dependabot.yml").read_text(encoding="utf-8"))
+    actions = next(u for u in dependabot["updates"] if u["package-ecosystem"] == "github-actions")
+    assert "/.github/actions/build-client" in actions["directories"]

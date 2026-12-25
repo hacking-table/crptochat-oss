@@ -220,8 +220,13 @@ jobs:
     name: publish-crptochat-client
     needs: [prepare, build, build-web, macos-1, macos-2, macos-3, macos-4]
     # Runs from main or a version tag only; a manual run on another branch
-    # just builds and tests the binaries.
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
+    # just builds and tests the binaries. The approval is not asked for when
+    # something mandatory failed. "build" may be "cancelled" when only Windows got
+    # no machine; the Linux files are checked again below, before signing.
+    if: >-
+      ${{ !cancelled() && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+      && needs.prepare.result == 'success' && needs.build.result != 'failure'
+      && needs.build-web.result == 'success' }}
     # signing key and release token live only in this environment, which
     # only main and v* tags can use and which waits for the maintainer's approval
     environment: release
