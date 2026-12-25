@@ -488,7 +488,7 @@ Tudo o que o menu faz também existe como comando:
 | `/join #canal` | entra em um canal (pede a senha se for privado) |
 | `/leave` | sai do canal atual ou fecha a conversa direta |
 | `/msg nick texto` | mensagem direta |
-| `/query nick` | abre uma janela de conversa direta; o que você digitar enquanto ela abre espera por ela (vale também para `/join` e `/create`) |
+| `/query nick` | abre uma janela de conversa direta; o que você digitar enquanto ela abre espera por ela, a menos que você troque de janela (vale também para `/join` e `/create`) |
 | `/mode #canal +t 1h\|-t`, `/ttl nick 10m\|off` | mensagens temporárias no canal e na conversa direta |
 | `/mode #canal +h 7\|-h` | histórico cifrado por 7 dias num canal privado (desligado por padrão) |
 | `/chanpass #canal [gerar]` | troca a senha do canal privado e gira a chave (só o dono); `gerar` sorteia uma senha forte |
