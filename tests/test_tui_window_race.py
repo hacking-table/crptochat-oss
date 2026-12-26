@@ -7,10 +7,10 @@ still on screen."""
 import asyncio
 
 import pytest
-from test_tui_features import World, home, lines, type_line, until  # noqa: F401
+from test_tui_features import World, choose, home, lines, type_line, until  # noqa: F401
 from textual.widgets import Input
 
-from crptochat.tui import CONSOLE, PassScreen
+from crptochat.tui import CONSOLE, ChoiceScreen, FormScreen, PassScreen, SearchScreen
 
 
 def slow_link(client):
@@ -403,4 +403,118 @@ def test_changing_window_while_a_channel_opens(home):       # noqa: F811
         await until(pilot, lambda: got(alice, "@neo") == ["só para alice"] and "#outro" in app.buffers)
         await pilot.pause(0.2)
         assert app.current == "@alice" and got(bob, "#outro") == got(bob, "#publico") == []
+    two_people(home, steps)
+
+
+def test_a_wrong_password_gives_back_what_was_typed(home):  # noqa: F811
+    async def steps(pilot, app, bob):
+        await bob.create("#cofre", "senha-do-cofre")
+        gate = slow_link(app.client)
+        for line in ("/join #cofre", "um", "dois"):
+            await type_line(pilot, line)
+        gate.set()
+        await until(pilot, lambda: isinstance(app.screen, PassScreen))
+        gate.clear()
+        app.screen.query_one("#p1", Input).value = "senha-errada"
+        await pilot.press("enter")
+        await until(pilot, lambda: not app.in_dialog)
+        await type_line(pilot, "três")                      # still waiting for the answer
+        gate.set()
+        await until(pilot, lambda: app.input.value == "um")
+        assert app.current == "#publico" and app.input.sent[-3:] == ["um", "dois", "três"]
+        assert any("#cofre não abriu" in line for line in lines(app, "#publico"))
+        assert not app._openings and app._opening is None
+        app.input.value = ""
+        await type_line(pilot, "oi canal")                  # and the channel works again
+        await until(pilot, lambda: got(bob, "#publico") == ["oi canal"])
+        assert got(bob, "#cofre") == []
+    scenario(home, steps)
+
+
+async def click_the_list(pilot, app):
+    row = app.query_one("#buffers").rows.index("@alice")
+    await pilot.click("#buffers", offset=(4, row + 1))
+
+
+async def pick_in_the_menu(pilot, app):
+    app.run_cmd(app.menu_windows())
+    await until(pilot, lambda: isinstance(app.screen, ChoiceScreen))
+    await choose(pilot, app, "@alice")
+
+
+async def open_a_search_result(pilot, app):
+    app.note("agulha no palheiro", buffer="@alice")
+    app.action_search()
+    await until(pilot, lambda: isinstance(app.screen, SearchScreen))
+    app.screen.query_one("#query", Input).value = "agulha"
+    await until(pilot, lambda: app.screen.found)
+    await pilot.press("enter")
+
+
+@pytest.mark.parametrize("change", [click_the_list, pick_in_the_menu, open_a_search_result])
+def test_every_way_of_changing_window_ends_the_wait(home, change):           # noqa: F811
+    async def steps(pilot, app, bob, alice):
+        gate = slow_link(app.client)
+        await type_line(pilot, "/query bob")
+        await type_line(pilot, "para bob")
+        await change(pilot, app)
+        await until(pilot, lambda: app.current == "@alice" and not app.in_dialog)
+        await type_line(pilot, "só para alice")
+        gate.set()
+        await until(pilot, lambda: got(alice, "@neo") == ["só para alice"] and not app._openings)
+        await pilot.pause(0.2)
+        assert app.current == "@alice" and got(bob, "@neo") == got(bob, "#publico") == []
+        assert "para bob" in app.input.sent
+    two_people(home, steps)
+
+
+@pytest.mark.parametrize("menu, choice, screen, answer", [
+    ("menu_mod", "bob", ChoiceScreen, "kick"),
+    ("menu_policy", "ttl", FormScreen, "1h"),
+    ("menu_policy", "slow", FormScreen, "30"),
+])
+def test_a_window_that_changes_at_the_last_question_of_a_menu(home, menu, choice, screen, answer):   # noqa: F811
+    async def steps(pilot, app, bob):
+        for name in ("#meu", "#outro"):                     # neo owns both, so either could be changed
+            await type_line(pilot, f"/create {name}")
+            await until(pilot, lambda name=name: app.current == name)
+            await bob.join(name)
+        await until(pilot, lambda: all("bob" in app.client.channels[c].members for c in ("#meu", "#outro")))
+        app.go("#meu")
+        asked, before = [], {c: dict(app.client.channels[c].policy) for c in ("#meu", "#outro")}
+
+        async def ask(dialog):
+            asked.append(type(dialog))
+            if len(asked) == 1:
+                return choice
+            app.switch("#outro")                            # e.g. an autojoin that finished now
+            return [answer] if isinstance(dialog, FormScreen) else answer
+        app.ask = ask
+        app.run_cmd(getattr(app, menu)())
+        await until(pilot, lambda: len(asked) == 2)
+        await pilot.pause(0.3)
+        assert asked == [ChoiceScreen, screen]
+        assert any("a janela mudou de #meu para #outro" in line for line in lines(app, "#outro"))
+        for name in ("#meu", "#outro"):
+            assert "bob" in app.client.channels[name].members
+            assert app.client.channels[name].policy == before[name]
+    scenario(home, steps)
+
+
+def test_clearing_the_screen_forgets_every_line_that_waits(home):            # noqa: F811
+    async def steps(pilot, app, bob, alice):
+        gate = slow_link(app.client)
+        for window, text in (("#publico", "segredo um"), ("@alice", "segredo dois")):    # asked for twice
+            app.go(window)
+            await type_line(pilot, "/query bob")
+            await type_line(pilot, text)
+        assert [op.held for op in app._openings["@bob"]] == [["segredo um"], ["segredo dois"]]
+        app.clear_sensitive()
+        assert [op.held for op in app._openings["@bob"]] == [[], []]
+        gate.set()
+        await until(pilot, lambda: not app._openings and app.current == "@bob")
+        await pilot.pause(0.2)
+        assert got(bob, "@neo") == got(alice, "@neo") == got(bob, "#publico") == []
+        assert app.input.value == "" and app.input.sent == []
+        assert not any("segredo" in line for name in app.buffers for line in lines(app, name))
     two_people(home, steps)
