@@ -24,7 +24,7 @@ from textual.widgets.option_list import Option
 
 from . import __version__, crypto, kt as ktlog, ktmonitor
 from . import audio
-from .audio import AudioError, Player, Recorder, sniff
+from .audio import AudioError, Player, Recorder, RecordingCancelled, sniff
 from .client import ChatClient, ChatError, NeedPassphrase
 from .p2p import human_size
 from .protocol import (
@@ -1910,7 +1910,7 @@ class ChatApp(App):
         return values[0] if values else None
 
     def action_menu(self) -> None:
-        if self.recorder.active:        # Esc while recording cancels it
+        if self.recorder.busy:          # Esc while recording cancels it
             self.run_cmd(self.cancel_recording())
             return
         if not self.in_dialog:
@@ -1922,7 +1922,7 @@ class ChatApp(App):
     async def menu_flow(self) -> None:
         window = self.current
         choice = await self.ask(ChoiceScreen("", MENU))
-        if choice in ("leave", "send", "mod", "policy", "invite"):
+        if choice in ("leave", "send", "mod", "policy", "invite", "rec", "clear"):
             self._still_in(window)
         if choice:
             await getattr(self, "menu_" + choice)()
@@ -2032,16 +2032,24 @@ class ChatApp(App):
     async def start_recording(self) -> None:
         if self._opening is not None:            # F2: the target would be the old window
             raise ChatError("espere a conversa abrir antes de gravar")
-        if self.buffers[self.current].kind == "sys":
+        target = self.current                    # the window may change while the microphone opens
+        if self.buffers[target].kind == "sys":
             raise ChatError("abra um canal ou uma conversa direta antes de gravar")
         if self.voice_mask and not audio.can_mask():
             raise ChatError("a proteção de voz precisa do ffmpeg instalado; instale-o ou use "
                             "/voicemask off (expõe a sua voz verdadeira)")
         try:
             await self.recorder.start()
+        except RecordingCancelled:               # cancel_recording says so
+            return
         except AudioError as exc:
             raise ChatError(str(exc)) from None
-        self._rec_target = self.current
+        if not self.recorder.active:             # cancelled as soon as it opened
+            return
+        if target not in self.buffers:           # left, or removed from the channel, meanwhile
+            await self.recorder.cancel()
+            raise ChatError(f"{target} fechou antes de a gravação começar; nada foi gravado")
+        self._rec_target = target
         self._rec_tick()
         self._rec_timer = self.set_interval(0.5, self._rec_tick)
 
@@ -2063,7 +2071,7 @@ class ChatApp(App):
         await self.client.send_audio(target, data, seconds)
 
     async def cancel_recording(self) -> None:
-        if self.recorder.active:
+        if self.recorder.busy:
             self._rec_done()
             await self.recorder.cancel()
             self.note("gravação descartada", "warn")
