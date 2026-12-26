@@ -1922,7 +1922,7 @@ class ChatApp(App):
     async def menu_flow(self) -> None:
         window = self.current
         choice = await self.ask(ChoiceScreen("", MENU))
-        if choice in ("leave", "send", "mod", "policy", "invite"):
+        if choice in ("leave", "send", "mod", "policy", "invite", "rec", "clear"):
             self._still_in(window)
         if choice:
             await getattr(self, "menu_" + choice)()
@@ -2032,7 +2032,8 @@ class ChatApp(App):
     async def start_recording(self) -> None:
         if self._opening is not None:            # F2: the target would be the old window
             raise ChatError("espere a conversa abrir antes de gravar")
-        if self.buffers[self.current].kind == "sys":
+        target = self.current                    # the window may change while the microphone opens
+        if self.buffers[target].kind == "sys":
             raise ChatError("abra um canal ou uma conversa direta antes de gravar")
         if self.voice_mask and not audio.can_mask():
             raise ChatError("a proteção de voz precisa do ffmpeg instalado; instale-o ou use "
@@ -2041,7 +2042,10 @@ class ChatApp(App):
             await self.recorder.start()
         except AudioError as exc:
             raise ChatError(str(exc)) from None
-        self._rec_target = self.current
+        if target not in self.buffers:           # left, or removed from the channel, meanwhile
+            await self.recorder.cancel()
+            raise ChatError(f"{target} fechou antes de a gravação começar; nada foi gravado")
+        self._rec_target = target
         self._rec_tick()
         self._rec_timer = self.set_interval(0.5, self._rec_tick)
 

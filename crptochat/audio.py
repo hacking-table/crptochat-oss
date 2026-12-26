@@ -93,6 +93,14 @@ async def _spawn(argv: list[str]) -> asyncio.subprocess.Process:
         stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
 
 
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
 def _candidates(table, env: str, key: str, fmt: str | None = None):
     custom = os.environ.get(env)
     if custom:
@@ -167,6 +175,9 @@ class Recorder:
         self.proc: asyncio.subprocess.Process | None = None
         self.path = ""
         self.started = 0.0
+        self._starting = False           # the microphone is being opened
+        self._cancelled = False          # ... and nobody wants it any more
+        self._trying: asyncio.subprocess.Process | None = None
 
     @property
     def active(self) -> bool:
@@ -177,8 +188,15 @@ class Recorder:
         return time.monotonic() - self.started if self.proc else 0.0
 
     async def start(self) -> None:
-        if self.proc:
+        if self.proc or self._starting:      # a second recorder would be left running
             raise AudioError("já existe uma gravação em andamento")
+        self._starting, self._cancelled = True, False
+        try:
+            await self._open()
+        finally:
+            self._starting = False
+
+    async def _open(self) -> None:
         tried = False
         for argv, fmt in _candidates(RECORDERS, "CRPTOCHAT_REC_CMD", "{out}"):
             tried = True
@@ -188,13 +206,24 @@ class Recorder:
             except OSError:
                 _wipe(path)
                 continue
-            try:  # a recorder that dies right away has no usable input device
-                await asyncio.wait_for(proc.wait(), 0.6)
+            except asyncio.CancelledError:
                 _wipe(path)
-                continue
+                raise
+            self._trying = proc
+            try:  # a recorder that dies right away has no usable input device
+                if not self._cancelled:      # while the process was being created
+                    await asyncio.wait_for(proc.wait(), 0.6)
             except asyncio.TimeoutError:
-                self.proc, self.path, self.started = proc, path, time.monotonic()
-                return
+                if not self._cancelled:
+                    self.proc, self.path, self.started = proc, path, time.monotonic()
+                    return
+            finally:
+                self._trying = None
+                if self.proc is not proc:
+                    _kill(proc)
+                    _wipe(path)
+            if self._cancelled:
+                raise AudioError("gravação cancelada")
         raise AudioError(
             "não foi possível acessar o microfone" if tried else
             "nenhum gravador encontrado: instale ffmpeg, pulseaudio-utils, pipewire ou alsa-utils")
@@ -232,6 +261,9 @@ class Recorder:
         return data, fmt, seconds
 
     async def cancel(self) -> None:
+        self._cancelled = True
+        if self._trying:
+            _kill(self._trying)
         if self.proc:
             await self._finish()
             _wipe(self.path)

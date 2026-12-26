@@ -491,10 +491,9 @@ def test_a_window_that_changes_at_the_last_question_of_a_menu(home, menu, choice
             return [answer] if isinstance(dialog, FormScreen) else answer
         app.ask = ask
         app.run_cmd(getattr(app, menu)())
-        await until(pilot, lambda: len(asked) == 2)
-        await pilot.pause(0.3)
+        await until(pilot, lambda: any("a janela mudou de #meu para #outro" in line for line in lines(app, "#outro")))
+        await pilot.pause(0.2)
         assert asked == [ChoiceScreen, screen]
-        assert any("a janela mudou de #meu para #outro" in line for line in lines(app, "#outro"))
         for name in ("#meu", "#outro"):
             assert "bob" in app.client.channels[name].members
             assert app.client.channels[name].policy == before[name]
