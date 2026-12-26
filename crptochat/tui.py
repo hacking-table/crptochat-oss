@@ -24,7 +24,7 @@ from textual.widgets.option_list import Option
 
 from . import __version__, crypto, kt as ktlog, ktmonitor
 from . import audio
-from .audio import AudioError, Player, Recorder, sniff
+from .audio import AudioError, Player, Recorder, RecordingCancelled, sniff
 from .client import ChatClient, ChatError, NeedPassphrase
 from .p2p import human_size
 from .protocol import (
@@ -1910,7 +1910,7 @@ class ChatApp(App):
         return values[0] if values else None
 
     def action_menu(self) -> None:
-        if self.recorder.active:        # Esc while recording cancels it
+        if self.recorder.busy:          # Esc while recording cancels it
             self.run_cmd(self.cancel_recording())
             return
         if not self.in_dialog:
@@ -2040,8 +2040,12 @@ class ChatApp(App):
                             "/voicemask off (expõe a sua voz verdadeira)")
         try:
             await self.recorder.start()
+        except RecordingCancelled:               # cancel_recording says so
+            return
         except AudioError as exc:
             raise ChatError(str(exc)) from None
+        if not self.recorder.active:             # cancelled as soon as it opened
+            return
         if target not in self.buffers:           # left, or removed from the channel, meanwhile
             await self.recorder.cancel()
             raise ChatError(f"{target} fechou antes de a gravação começar; nada foi gravado")
@@ -2067,7 +2071,7 @@ class ChatApp(App):
         await self.client.send_audio(target, data, seconds)
 
     async def cancel_recording(self) -> None:
-        if self.recorder.active:
+        if self.recorder.busy:
             self._rec_done()
             await self.recorder.cancel()
             self.note("gravação descartada", "warn")

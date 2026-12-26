@@ -47,8 +47,15 @@ PLAYERS = [
 ]
 
 
+OPENING = 0.6        # seconds a recorder must survive to count as recording
+
+
 class AudioError(Exception):
     pass
+
+
+class RecordingCancelled(AudioError):
+    """Cancelled while the microphone was still being opened."""
 
 
 def sniff(data: bytes) -> str | None:
@@ -101,9 +108,17 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+async def _killed(proc: asyncio.subprocess.Process) -> None:
+    _kill(proc)
+    try:
+        await asyncio.wait_for(proc.wait(), 5)
+    except asyncio.TimeoutError:
+        pass
+
+
 def _candidates(table, env: str, key: str, fmt: str | None = None):
     custom = os.environ.get(env)
-    if custom:
+    if custom and custom.strip():
         argv = shlex.split(custom)
         ext = os.environ.get("CRPTOCHAT_REC_FMT") or ("ogg" if any(a.endswith(".ogg}") for a in argv) else None)
         yield argv, ext
@@ -175,7 +190,7 @@ class Recorder:
         self.proc: asyncio.subprocess.Process | None = None
         self.path = ""
         self.started = 0.0
-        self._starting = False           # the microphone is being opened
+        self._starting: asyncio.Event | None = None      # the microphone is being opened; set when done
         self._cancelled = False          # ... and nobody wants it any more
         self._trying: asyncio.subprocess.Process | None = None
 
@@ -184,17 +199,23 @@ class Recorder:
         return self.proc is not None
 
     @property
+    def busy(self) -> bool:
+        """Recording, or about to: what cancel() stops."""
+        return self.active or self._starting is not None
+
+    @property
     def elapsed(self) -> float:
         return time.monotonic() - self.started if self.proc else 0.0
 
     async def start(self) -> None:
-        if self.proc or self._starting:      # a second recorder would be left running
+        if self.busy:                        # a second recorder would be left running
             raise AudioError("já existe uma gravação em andamento")
-        self._starting, self._cancelled = True, False
+        self._starting, self._cancelled = asyncio.Event(), False
         try:
             await self._open()
         finally:
-            self._starting = False
+            self._starting.set()
+            self._starting = None
 
     async def _open(self) -> None:
         tried = False
@@ -206,13 +227,13 @@ class Recorder:
             except OSError:
                 _wipe(path)
                 continue
-            except asyncio.CancelledError:
+            except BaseException:
                 _wipe(path)
                 raise
             self._trying = proc
             try:  # a recorder that dies right away has no usable input device
                 if not self._cancelled:      # while the process was being created
-                    await asyncio.wait_for(proc.wait(), 0.6)
+                    await asyncio.wait_for(proc.wait(), OPENING)
             except asyncio.TimeoutError:
                 if not self._cancelled:
                     self.proc, self.path, self.started = proc, path, time.monotonic()
@@ -220,10 +241,12 @@ class Recorder:
             finally:
                 self._trying = None
                 if self.proc is not proc:
-                    _kill(proc)
-                    _wipe(path)
+                    try:
+                        await _killed(proc)
+                    finally:
+                        _wipe(path)
             if self._cancelled:
-                raise AudioError("gravação cancelada")
+                raise RecordingCancelled("gravação cancelada")
         raise AudioError(
             "não foi possível acessar o microfone" if tried else
             "nenhum gravador encontrado: instale ffmpeg, pulseaudio-utils, pipewire ou alsa-utils")
@@ -245,14 +268,15 @@ class Recorder:
         if not self.proc:
             raise AudioError("nenhuma gravação em andamento")
         seconds = min(self.elapsed, MAX_SECONDS)
+        path = self.path                     # a new recording may start meanwhile
         await self._finish()
         try:
-            with open(self.path, "rb") as fh:
+            with open(path, "rb") as fh:
                 data = fh.read(MAX_BYTES + 1)
         except OSError:
             data = b""
         finally:
-            _wipe(self.path)
+            _wipe(path)
         fmt = sniff(data)
         if not fmt or len(data) < 64:
             raise AudioError("a gravação saiu vazia (microfone mudo ou sem permissão?)")
@@ -261,12 +285,16 @@ class Recorder:
         return data, fmt, seconds
 
     async def cancel(self) -> None:
+        """Returns when no recorder is running and its file is gone: the program may end next."""
         self._cancelled = True
         if self._trying:
             _kill(self._trying)
+        if self._starting:
+            await self._starting.wait()
         if self.proc:
+            path = self.path                 # a new recording may start meanwhile
             await self._finish()
-            _wipe(self.path)
+            _wipe(path)
 
 
 class Player:
