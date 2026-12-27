@@ -81,10 +81,13 @@ contêiner do servidor não é recriado no bootstrap, então a 7777 e o PIN não
    e confere assinatura, versão = tag pedida, `commit` ancestral de `origin/main`. Recusa
    downgrade e uma RELEASE da **mesma tag** com `built` mais antigo que o publicado.
 4. **Snapshot obrigatório** (se falhar, nada começa): ID da imagem em uso, compose,
-   `git rev-parse HEAD` de `/opt/crptochat` e `deploy.state`. A imagem em uso ganha o nome
-   `crptochat-server:anterior`, para continuar existindo depois do build. Se ela já não
-   existir, o deploy não começa, porque não teria como voltar atrás. Com o `crptochat`
-   parado, a `:anterior` não é trocada.
+   `git rev-parse HEAD` de `/opt/crptochat` e `deploy.state`. A imagem em uso, se
+   o servidor responde com o PIN certo, ganha o nome `crptochat-server:ultima-boa`: o
+   build tira dela o nome `crptochat-server`, e sem nome ela pode sumir. Se ela já não
+   existir, o deploy não começa, porque não teria como voltar atrás. Com o servidor fora
+   do ar, a `:ultima-boa` não é trocada, porque o contêiner pode ser o resto de um deploy
+   que falhou. A restauração usa sempre a `:ultima-boa`, e um deploy que dá certo passa o
+   nome para a imagem nova.
 5. Backup do volume, `git checkout` do commit da RELEASE, e então **staging**: cliente web,
    binários (só nomes da lista fechada `DOWNLOAD_ASSET_NAMES`), páginas e compose, tudo
    baixado e conferido contra o SHA-256 da RELEASE, com `755`/`644` antes de publicar.

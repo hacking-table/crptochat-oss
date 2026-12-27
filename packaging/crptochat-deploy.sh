@@ -25,7 +25,11 @@ CONTAINER=${CRPTOCHAT_CONTAINER:-crptochat}
 SERVICE=server
 NETWORK=crptochat
 IMAGE=${CRPTOCHAT_IMAGE:-crptochat-server}
-PREV_IMAGE=${IMAGE}:anterior
+# the last image proven to serve (see keep_good_image); IMAGE may come with a tag
+case "${IMAGE##*/}" in
+  *:*) GOOD_IMAGE=${IMAGE%:*}:ultima-boa ;;
+  *) GOOD_IMAGE=${IMAGE}:ultima-boa ;;
+esac
 DATA_VOLUME=${CRPTOCHAT_DATA_VOLUME:-crptochat-setup_crptochat-data}
 CLIENT_REPO=${CRPTOCHAT_CLIENT_REPO:-hacking-table/crptochat-client}
 SITE_ROOT=${CRPTOCHAT_SITE_ROOT:-/opt/crptochat-site}
@@ -210,13 +214,16 @@ ensure_network() {
 # other containers' published ports and, when the server itself is not publishing
 # 7777, a bind on the host (another process, or a container on the host's network).
 # The holder's name goes to the log file only: stdout is the public Actions log.
+# HostConfig too: a container between two restarts has nothing in NetworkSettings.
+# A server already publishing 7777 needs no bind: the new container asks docker for
+# the same addresses, and nobody else can hold them meanwhile.
 # Inline python, not deploy_lib: this runs before REPO_DIR is on the release's commit.
 port_free() {
   names=$(docker ps --format '{{.Names}}') || { log "porta 7777: docker ps falhou"; return 1; }
   for name in $names; do
     [ "$name" != "$CONTAINER" ] || continue
     published=$(docker inspect --format \
-      '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}}={{.HostPort}} {{end}}{{end}}' "$name" 2>/dev/null) \
+      '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}}={{.HostPort}} {{end}}{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{$p}}={{.HostPort}} {{end}}{{end}}' "$name" 2>/dev/null) \
       || continue        # gone since the ps
     for item in $published; do
       case "$item" in
@@ -378,6 +385,27 @@ publish_restore_prevs() {
 # Everything the restore needs, or the deploy does not start: image ID, compose,
 # git HEAD of REPO_DIR, deploy.state. The site is not copied: it is restored by
 # rename from the .prev copies.
+# GOOD_IMAGE always names the image of deploy.state's version, so the restore has one
+# place to go back to:
+# - here, the running image takes the name if the server really serves. The build
+#   takes the name $IMAGE away from it, and an image with no name may be collected;
+# - a server that is down or missing may be what a failed deploy left: the name stays;
+# - a deploy that passed the health check gives the name to the new image.
+keep_good_image() {
+  pin=$1
+  img=$(cat "$SNAP_DIR/image_id")
+  if [ -n "$img" ] && verify_server "$pin"; then
+    to_log docker tag "$img" "$GOOD_IMAGE" \
+      || fail "snapshot: a imagem do servidor em uso não existe mais; sem ela não há como voltar atrás"
+  elif docker image inspect "$GOOD_IMAGE" >/dev/null 2>&1; then
+    log "snapshot: o servidor não está no ar; se o deploy falhar, volta para ${GOOD_IMAGE}"
+  elif [ -n "$img" ] && to_log docker tag "$img" "$GOOD_IMAGE"; then
+    log "snapshot: o servidor não está no ar e não há ${GOOD_IMAGE}; guardada a imagem do contêiner"
+  else
+    log "snapshot: o servidor não está no ar e não há imagem para voltar atrás"
+  fi
+}
+
 snapshot_create() {
   SNAP_DIR="${DEPLOY_TMP}/snap"
   mkdir -p "$SNAP_DIR" || fail "snapshot: não foi possível criar ${SNAP_DIR}"
@@ -387,16 +415,6 @@ snapshot_create() {
     docker inspect --format '{{.Image}}' "$CONTAINER" > "$SNAP_DIR/image_id" \
       || fail "snapshot: imagem do contêiner"
     [ -s "$SNAP_DIR/image_id" ] || fail "snapshot: imagem do contêiner vazia"
-    # The build takes the name $IMAGE away from this image; with no name left it can
-    # be collected, and the restore has nothing to go back to. A name of its own keeps
-    # it. A stopped container may be what a failed deploy left: then the name stays on
-    # the last image that was really running.
-    if [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = true ]; then
-      to_log docker tag "$(cat "$SNAP_DIR/image_id")" "$PREV_IMAGE" \
-        || fail "snapshot: a imagem do servidor em uso não existe mais; sem ela não há como voltar atrás"
-    else
-      log "snapshot: ${CONTAINER} não está rodando; ${PREV_IMAGE} fica como está"
-    fi
   else
     : > "$SNAP_DIR/image_id"
   fi
@@ -409,6 +427,7 @@ snapshot_create() {
   if [ -f "$STATE_FILE" ]; then
     cp "$STATE_FILE" "$SNAP_DIR/deploy.state" || fail "snapshot: deploy.state"
   fi
+  keep_good_image "$1"
   log "snapshot do estado atual gravado"
 }
 
@@ -680,13 +699,7 @@ snapshot_restore() {
   old_head=$(cat "$SNAP_DIR/git_head")
   (umask 022; cd "$REPO_DIR" && git checkout -q main && git reset -q --hard "$old_head") \
     || log "restore: git de ${REPO_DIR} não voltou para ${old_head}"
-  if [ -s "$SNAP_DIR/image_id" ]; then
-    img=$(cat "$SNAP_DIR/image_id")
-    docker tag "$img" "$IMAGE" || {
-      log "restore: não foi possível retag da imagem $img; usando ${PREV_IMAGE}"
-      docker tag "$PREV_IMAGE" "$IMAGE" || log "restore: ${PREV_IMAGE} também não existe"
-    }
-  fi
+  docker tag "$GOOD_IMAGE" "$IMAGE" || log "restore: ${GOOD_IMAGE} não existe; ${IMAGE} fica como está"
   if [ -f "$SNAP_DIR/deploy.state" ]; then
     cp "$SNAP_DIR/deploy.state" "$STATE_FILE"
   fi
@@ -770,7 +783,7 @@ main() {
     fail "recusa RELEASE de ${new_tag} mais antiga (built ${built}) que a publicada (built ${state_built})"
   fi
 
-  snapshot_create
+  snapshot_create "$pin_before"
   # The body runs in the background and main waits for it: a signal interrupts
   # the wait right away (the trap stops the body and the restore runs). It is not
   # called under ||, &&, if or !: in dash (the VM's /bin/sh) a function called in
@@ -788,6 +801,7 @@ main() {
   set -e
   if [ "$rc" -eq 0 ]; then
     write_state "$new_tag" "$pin_before" "$built" "$commit"
+    to_log docker tag "$IMAGE" "$GOOD_IMAGE" || log "não foi possível nomear ${GOOD_IMAGE}"
     publish_discard_prevs
     log "deploy ${new_tag} concluído (PIN $(short_pin "$pin_before"))"
     exit 0
