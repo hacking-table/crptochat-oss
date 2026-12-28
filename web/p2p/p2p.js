@@ -38,6 +38,7 @@ const BURST = 120, REFILL = 10;  // messages a member may send at once, and per 
 const MAX_OFFERS = 3;            // files one member may have waiting or on the way here
 const QUEUED = 256 * 1024;       // bytes of a file waiting in the channel: text still gets through
 const MAX_HELD = 200 * 1024 * 1024;   // bytes of files kept in memory, from everyone
+const LATE_MS = 60000;           // pieces still on the way after "cancelar" are expected for this long
 const MAX_ENDED = 1000;          // files one member may offer in a conversation
 const PREVIEW = 1024;            // pixels of a photo on screen (phones have little memory for these)
 const STUN = [{ urls: "stun:stun.l.google.com:19302" }];
@@ -336,14 +337,15 @@ async function receive(id, l, data, granted) {
   }
   if (typeof data === "string") throw new Error("mensagem sem cifra");
   const msg = await l.session.open(data);
-  if (!msg || typeof msg.t !== "string") return;
   const reply = await l.session.control(msg);     // the page's cipher renewing its key
   if (reply !== undefined) { if (reply) sendTo(l, reply); return; }
   if (l.session.due) sendTo(l, null);
-  if (granted && msg.t !== "fd") {                // it was not a piece: it counts like any message
+  if (granted && (!msg || msg.t !== "fd")) {      // it was not a piece: it counts like any message
     l.grant++;
+    settle(l);
     if (!allowed(l)) throw new Error("mensagens demais");
   }
+  if (!msg || typeof msg.t !== "string") return;
   if (msg.t === "hi" && !l.open) {
     if (msg.id !== id) throw new Error("não é quem deveria ser");
     l.nick = nickFor(msg.nick, id);
@@ -544,9 +546,17 @@ async function push(f, id, l, t) {
 // `late`: pieces that may still come, sent before the other end knew. They are thrown away.
 function ended(l, f, late = 0) {
   l.incoming.delete(f.id);
-  l.ended.set(f.id, late);
-  if (l.ended.size > MAX_ENDED) throw new Error("arquivos demais");
-  if (![...l.incoming.values()].some((x) => x.pieces) && ![...l.ended.values()].some((n) => n > 0)) l.grant = 0;
+  l.ended.set(f.id, { late, until: performance.now() + LATE_MS });
+  settle(l);
+  if (late) setTimeout(() => settle(l), LATE_MS + 100);
+}
+
+// The room for pieces is never more than what the files on their way still need.
+function settle(l) {
+  let need = 0;
+  for (const f of l.incoming.values()) if (f.pieces) need += framesFor(f.size - f.pieces.got);
+  for (const e of l.ended.values()) if (e.late && e.until > performance.now()) need += framesFor(e.late * PIECE);
+  l.grant = Math.min(l.grant, need);
 }
 
 const held = new Map();       // line -> { size, saved }: files that arrived, still in memory
@@ -561,17 +571,21 @@ function release(p) {
 // Room for `size` more bytes: what was already saved goes first. What was not is never thrown away.
 function roomFor(size) {
   let total = size;
+  const out = [];
   for (const [, l] of links) for (const f of l.incoming.values()) if (f.pieces) total += f.size;
   for (const h of held.values()) total += h.size;
   for (const [p, h] of held) {
     if (total <= MAX_HELD) break;
-    if (h.saved && performance.now() - h.saved > 5000) { release(p); total -= h.size; }     // the browser had time to copy it
+    if (h.saved && performance.now() - h.saved > 5000) { out.push(p); total -= h.size; }     // the browser had time to copy it
   }
-  return total <= MAX_HELD;
+  if (total > MAX_HELD) return false;             // it would not be enough: nothing goes
+  out.forEach(release);
+  return true;
 }
 
 function fileOffered(id, l, f) {
   if (l.incoming.has(f.id) || l.ended.has(f.id) || outgoing.has(f.id)) throw new Error("arquivo repetido");
+  if (l.ended.size >= MAX_ENDED) throw new Error("arquivos demais");
   if (l.incoming.size >= MAX_OFFERS) { sendTo(l, { t: "fn", id: f.id }); return; }
   l.incoming.set(f.id, f);
   const stop = (text) => () => {
@@ -594,11 +608,12 @@ function fileOffered(id, l, f) {
 
 function piece(l, msg) {
   const f = l.incoming.get(msg.id);
-  const late = f ? 0 : l.ended.get(msg.id);
-  if (late > 0) { l.ended.set(msg.id, late - 1); return; }
+  const past = f ? null : l.ended.get(msg.id);
+  if (past && past.late > 0) { past.late--; settle(l); return; }
   if (!f || !f.pieces) throw new Error("arquivo que ninguém aceitou");
   if (!f.pieces.add(msg.d)) { f.line.set(`${Math.floor(f.pieces.got * 100 / f.size)}%`); return; }
   ended(l, f);
+  if (!f.line.p.isConnected) $("log").append(f.line.p);     // too many lines since: it comes back, to be saved
   f.line.set("recebido", true);
   // never as a page: a file opened from here would run as if it were this site
   const blob = new Blob(f.pieces.parts, { type: f.photo ? "image/jpeg" : "application/octet-stream" });

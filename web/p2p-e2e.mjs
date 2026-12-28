@@ -32,11 +32,11 @@ export async function p2pChecks({ origin, check }) {
   };
   const lan = (p) => p.check("#net-lan");
   // a hostile member: the page with its script changed (what it sends goes through its own cipher)
-  const hostile = async (from, to) => {
+  const hostile = async (from, to, from2 = "", to2 = "") => {
     const x = await page();
     const source = fs.readFileSync(path.join(DIST, "p2p", assets(), "p2p.js"), "utf8");
-    if (!source.includes(from)) throw new Error("p2p.js mudou: falta " + from);
-    await x.ctx.route("**/p2p/a/*/p2p.js", (route) => route.fulfill({ contentType: "text/javascript", body: source.replace(from, to) }));
+    for (const part of [from, from2]) if (!source.includes(part)) throw new Error("p2p.js mudou: falta " + part);
+    await x.ctx.route("**/p2p/a/*/p2p.js", (route) => route.fulfill({ contentType: "text/javascript", body: source.replace(from, to).replace(from2, to2) }));
     return x;
   };
   // host invites, guest answers: both in the chat
@@ -622,6 +622,71 @@ export async function p2pChecks({ origin, check }) {
     await said(h.p, "arquivo repetido");
     check("p2p: id de um arquivo que já terminou não volta", true);
     await end(h, x);
+    // the room for pieces ends with the file: the grant of the only link of a page that shows it
+    const watched = "const invites = new Map();";
+    const grantOf = (p) => p.evaluate(() => [...window.links_.values()][0].grant);
+    const see = (...more) => hostile(watched, "window.links_ = links; " + watched, ...more);
+    const against = async (h_, code) => {
+      const x_ = await hostile(say, `{ ${code} }`);
+      watch(["dona", h_.p], ["hostil", x_.p]);
+      await connect(h_, x_, "dona", "hostil");
+      await linked(x_.p, "dona");
+      await x_.p.fill("#text", "oi"); await x_.p.press("#text", "Enter");
+      return [h_, x_];
+    };
+    const again = async (p) => { await p.fill("#text", "oi"); await p.press("#text", "Enter"); };
+    const offer = 'if (!l.go) { l.go = true; sendTo(l, { t: "f", id: "aaaaaaaaaaaa", name: "a", size: 20000000 }); } else ';
+    [h, x] = await against(await see(), offer + `l.out.then(async () => {     // all at once: they are in before the first is opened
+      const all = [await l.session.seal({ t: "fn", id: "aaaaaaaaaaaa" })];
+      for (let i = 0; i < 50; i++) all.push(await l.session.seal({ t: "m", text: "n" + i + "." }));
+      for (const frame of all) l.dc.send(frame);
+    });`);
+    await said(h.p, "arquivo a \\("); await press(h.p, "receber"); await said(h.p, "· 0%");
+    const open = await grantOf(h.p);
+    await h.p.evaluate(() => {                      // a busy device: the first takes its time
+      const real = crypto.subtle.decrypt; let first = true;
+      crypto.subtle.decrypt = async function (...v) {
+        if (first) { first = false; await new Promise((ok) => setTimeout(ok, 500)); }
+        return real.apply(this, v);
+      };
+    });
+    await again(x.p); await said(h.p, "n49\\.");
+    check("p2p: arquivo cancelado por quem manda não deixa passagem aberta", open > 1000 && await grantOf(h.p) === 0, `${open} -> ${await grantOf(h.p)}`);
+    await end(h, x);
+    [h, x] = await against(await see("const LATE_MS = 60000;", "const LATE_MS = 300;"), offer + ";");
+    await said(h.p, "arquivo a \\("); await press(h.p, "receber"); await said(h.p, "· 0%"); await press(h.p, "cancelar");
+    const kept_ = await grantOf(h.p);
+    await h.p.waitForTimeout(1000);
+    check("p2p: arquivo cancelado por quem recebe fecha a passagem depois de um tempo", kept_ > 1000 && await grantOf(h.p) === 0);
+    await end(h, x);
+    [h, x] = await against(await page(), offer + 'for (let i = 0; i < 400; i++) sendTo(l, {});');
+    await said(h.p, "arquivo a \\("); await press(h.p, "receber"); await said(h.p, "· 0%");
+    await again(x.p); await said(h.p, "mensagens demais");
+    check("p2p: mensagens vazias também contam na inundação", true);
+    await end(h, x);
+    [h, x] = await against(await hostile("const MAX_ENDED = 1000;", "const MAX_ENDED = 3;"),
+      'for (let i = 0; i < 4; i++) for (const t of ["f", "fn"]) sendTo(l, { t, id: "aaaaaaaaaaa" + i, name: "a", size: 9 });');
+    await said(h.p, "arquivos demais");
+    check("p2p: ofertas sem fim cortam a ligação antes de aparecer", await h.p.locator("#log .state").count() === 3);
+    await end(h, x);
+    // the line of a file scrolled out of the conversation while it was coming
+    h = await hostile("const MAX_LINES = 2000;", "const MAX_LINES = 4;"); x = await page();
+    await x.ctx.addInitScript(() => {
+      const real = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, "bufferedAmount").get;
+      Object.defineProperty(RTCDataChannel.prototype, "bufferedAmount", { get() { return window.clogged ? 1e6 : real.call(this); } });
+    });
+    watch(["dona", h.p], ["bia", x.p]);
+    await connect(h, x, "dona", "bia"); await linked(x.p, "dona");
+    await x.p.evaluate(() => { window.clogged = true; });
+    await pick(x.p, "file", "some.bin", Buffer.alloc(1000, 5));
+    await said(h.p, "some\\.bin"); await press(h.p, "receber");
+    for (let i = 0; i < 6; i++) { await x.p.fill("#text", `t${i}.`); await x.p.press("#text", "Enter"); }
+    await said(h.p, "t5\\.");
+    const gone = !/some\.bin/.test(await logText(h.p));
+    await x.p.evaluate(() => { window.clogged = false; });
+    await said(h.p, "some\\.bin[^m]*recebido");
+    check("p2p: arquivo cuja linha já tinha saído da tela volta para ser salvo", gone && (await saved(h.p)).bytes.length === 1000);
+    await end(h, x);
     // little memory: what was not saved stays, and the next waits
     h = await hostile("const MAX_HELD = 200 * 1024 * 1024;", "const MAX_HELD = 2500;"); x = await page();
     watch(["dona", h.p], ["bia", x.p]);
@@ -632,12 +697,17 @@ export async function p2pChecks({ origin, check }) {
       await said(h.p, `m${n}\\.bin`); await press(h.p, "receber"); await said(h.p, `m${n}\\.bin[^m]*recebido`);
     }
     await pick(x.p, "file", "m3.bin", Buffer.alloc(1000, 3));
-    await said(h.p, "m3\\.bin"); await press(h.p, "receber");
+    await pick(x.p, "file", "cheio.bin", Buffer.alloc(2400, 3));
+    const take = (name) => h.p.locator("#log p", { hasText: name }).locator("button", { hasText: "receber" }).click();
+    await said(h.p, "cheio\\.bin"); await take("m3.bin");
     await h.p.waitForFunction(() => /salve os que chegaram/.test(document.querySelector("#status").textContent));
     const kept = await h.p.locator("#log .save").count();
     await saved(h.p);                             // the last one, m2
-    await h.p.waitForTimeout(5200); await press(h.p, "receber"); await said(h.p, "m3\\.bin[^m]*recebido");
-    check("p2p: memória cheia: só sai o que já foi salvo", kept === 2 && /m2\.bin[^m]*já saiu da memória/.test(await logText(h.p))
+    await h.p.waitForTimeout(5200);
+    await take("cheio.bin");                      // does not fit even without m2: nothing goes
+    const whole = !/já saiu/.test(await logText(h.p));
+    await take("m3.bin"); await said(h.p, "m3\\.bin[^m]*recebido");
+    check("p2p: memória cheia: só sai o que já foi salvo", kept === 2 && whole && /m2\.bin[^m]*já saiu da memória/.test(await logText(h.p))
           && !/m1\.bin[^m]*já saiu/.test(await logText(h.p)));
     await end(h, x);
     // a member on the page from before files: it is not sent any
