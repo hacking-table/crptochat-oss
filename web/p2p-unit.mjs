@@ -422,7 +422,7 @@ test("um pedaço cabe numa mensagem da página", async () => {
 });
 
 test("tamanho declarado de um JPEG é lido antes de abrir a imagem", () => {
-  const sof = (w, h, kind = 0xc0) => [0xff, kind, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3];
+  const sof = (w, h, kind = 0xc0) => [0xff, kind, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3, ...Array(9).fill(1)];
   const app = (n) => [0xff, 0xe1, (n + 2) >> 8, (n + 2) & 255, ...Array(n).fill(0xff)];
   const size = (...parts) => jpegSize(Uint8Array.from([0xff, 0xd8, ...parts.flat()]));
   assert.deepEqual(size(app(300), sof(640, 480)), { width: 640, height: 480 });
@@ -431,7 +431,31 @@ test("tamanho declarado de um JPEG é lido antes de abrir a imagem", () => {
   for (const bad of [{ width: 2049, height: 1 }, { width: 1, height: 60000 }, { width: 0, height: 5 }, null]) assert.ok(!fitsScreen(bad));
   assert.equal(size([0xff, 0xda, 0, 4, 0, 0], sof(1, 1)), null);
   assert.equal(size([0xff, 0xe1, 0, 0], sof(1, 1)), null);
-  assert.equal(size(sof(1, 1).slice(0, 7)), null);
+  assert.equal(size(sof(1, 1).slice(0, 18)), null);
+  assert.equal(size([0xff, 0xc0, 0, 7, 8, 0, 1, 0, 1, 0, 0, 0]), null);
+  // a marker with no length before a huge size: read as if it had one, it leads to a
+  // small size put further on, where the browser never looks
+  const lead = [0x01, 0xff, ...Array.from({ length: 10 }, (_, i) => 0xd0 + i), 0xc8, 0xcc, 0xdc, 0xf0, 0x02];
+  for (const kind of lead) {
+    const bytes = new Uint8Array(65536);
+    bytes.set([0xff, 0xd8, 0xff, kind, ...sof(60000, 60000)]);
+    bytes.set(sof(10, 10), 2 + 2 + 0xffc0);
+    assert.equal(jpegSize(bytes), null, kind.toString(16));
+  }
   assert.equal(jpegSize(new Uint8Array()), null);
   assert.equal(jpegSize(new TextEncoder().encode("<svg xmlns='x' width='9' height='9'/>")), null);
+});
+
+test("renovação: um k2 antes de o k1 sair é recusado, e não estraga nada", async () => {
+  const [I, R] = await shake(...pair());
+  for (let i = 0; i < 50; i++) await R.open(await I.seal({ i }));
+  assert.ok(I.due && !R.due);
+  const making = I.renewal();
+  await assert.rejects(I.control({ t: "k2", e: "A".repeat(87), c: "A".repeat(1451) }), /fora de ordem/);
+  assert.ok(!I.due);
+  const k2 = await R.control(await R.open(await I.seal(await making)));
+  const k3 = await I.control(await I.open(await R.seal(k2)));
+  await R.control(await R.open(await I.seal(k3)));
+  assert.deepEqual(await R.open(await I.seal({ ok: 1 })), { ok: 1 });
+  await assert.rejects(I.control({ t: "k2" }), /fora de ordem/);
 });

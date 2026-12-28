@@ -37,6 +37,8 @@ const INVITE_MS = 60 * 60000;    // an unanswered invite stops working after thi
 const BURST = 120, REFILL = 10;  // messages a member may send at once, and per second after that
 const MAX_OFFERS = 3;            // files one member may have waiting or on the way here
 const QUEUED = 256 * 1024;       // bytes of a file waiting in the channel: text still gets through
+const MAX_HELD = 200 * 1024 * 1024;   // bytes of files kept in memory, from everyone
+const MAX_ENDED = 1000;          // files one member may offer in a conversation
 const PREVIEW = 1024;            // pixels of a photo on screen (phones have little memory for these)
 const STUN = [{ urls: "stun:stun.l.google.com:19302" }];
 const CHANNEL = "crptochat-p2p";
@@ -146,7 +148,7 @@ function line(cls, who, text) {
   const log = $("log"), end = follow();
   log.append(p);
   while (log.childElementCount > MAX_LINES) {
-    if (log.firstElementChild.dataset.url) URL.revokeObjectURL(log.firstElementChild.dataset.url);
+    release(log.firstElementChild);
     log.firstElementChild.remove();
   }
   if (cls === "me") log.scrollTop = log.scrollHeight; else end();
@@ -233,8 +235,11 @@ function sendTo(l, msg) {
       if (l.dc.readyState === "open") l.dc.send(frame);
     }
     const renew = await l.session.renewal();
-    if (renew) l.dc.send(await l.session.seal(renew));
-  }).catch(() => {});
+    if (renew) {
+      const frame = await l.session.seal(renew);
+      if (l.dc.readyState === "open") l.dc.send(frame);
+    }
+  }).catch((err) => { if (l.dc.readyState === "open") fail(l.id, l, err); });   // one lost, and no other would open
 }
 
 // In the clear (inside DTLS): the page is closing and cannot wait for the cipher.
@@ -246,9 +251,9 @@ function sendBye(l) { try { if (l.dc && l.dc.readyState === "open") l.dc.send('{
 // `via`: the member who relayed the setup; no person is in that loop, so it has to
 // open in a short time.
 function addLink(id, pc, dc, via = "") {
-  const l = { pc, dc: null, nick: known.get(id) || "", via, session: null, open: false, verified: false,
+  const l = { id, pc, dc: null, nick: known.get(id) || "", via, session: null, open: false, verified: false,
               out: Promise.resolve(), in: Promise.resolve(), credit: BURST, at: performance.now(),
-              files: false, incoming: new Map(), stopped: new Set(), grant: 0 };
+              files: false, incoming: new Map(), ended: new Map(), grant: 0 };
   links.set(id, l);
   const bind = (channel) => {
     l.dc = channel;
@@ -264,8 +269,9 @@ function addLink(id, pc, dc, via = "") {
     // one frame at a time, in the order they came: the cipher counts them
     channel.addEventListener("message", (ev) => {
       if (ev.data === '{"t":"bye"}') { l.in = l.in.then(() => drop(id, l)); return; }
-      if (!allowed(l)) { fail(id, l, new Error("mensagens demais")); return; }
-      l.in = l.in.then(() => (links.get(id) === l ? receive(id, l, ev.data) : null)).catch((err) => fail(id, l, err));
+      const granted = l.grant > 0 && !!l.grant--;                   // a piece of a file accepted here, it seems
+      if (!granted && !allowed(l)) { fail(id, l, new Error("mensagens demais")); return; }
+      l.in = l.in.then(() => (links.get(id) === l ? receive(id, l, ev.data, granted) : null)).catch((err) => fail(id, l, err));
     });
     channel.addEventListener("close", () => { l.in = l.in.then(() => drop(id, l)); });
   };
@@ -283,7 +289,6 @@ function allowed(l) {
   const now = performance.now();
   l.credit = Math.min(BURST, l.credit + (now - l.at) * REFILL / 1000);
   l.at = now;
-  if (l.credit < 1 && l.grant > 0) { l.grant--; return true; }     // the pieces of a file accepted here
   return --l.credit >= 0;
 }
 
@@ -316,7 +321,7 @@ function drop(id, l) {
   if (!links.size) { line("sys", "", "a conversa terminou: não sobrou ninguém conectado"); for (const c of ["text", "photo", "file"]) $(c).disabled = true; }
 }
 
-async function receive(id, l, data) {
+async function receive(id, l, data, granted) {
   if ((typeof data === "string" ? data.length : data.byteLength) > MAX_FRAME) throw new Error("mensagem grande demais");
   if (!l.session.ready) {                         // only the handshake, before the keys
     if (typeof data !== "string") throw new Error("mensagem antes do handshake");
@@ -334,7 +339,11 @@ async function receive(id, l, data) {
   if (!msg || typeof msg.t !== "string") return;
   const reply = await l.session.control(msg);     // the page's cipher renewing its key
   if (reply !== undefined) { if (reply) sendTo(l, reply); return; }
-  sendTo(l, null);
+  if (l.session.due) sendTo(l, null);
+  if (granted && msg.t !== "fd") {                // it was not a piece: it counts like any message
+    l.grant++;
+    if (!allowed(l)) throw new Error("mensagens demais");
+  }
   if (msg.t === "hi" && !l.open) {
     if (msg.id !== id) throw new Error("não é quem deveria ser");
     l.nick = nickFor(msg.nick, id);
@@ -501,8 +510,7 @@ function progress(f, id, state, over = false) {
 function answered(id, l, msg) {
   const got = msg.t === "fn" && l.incoming.get(msg.id);
   if (got) {                                      // the sender gave up; nothing of it comes after this
-    l.incoming.delete(msg.id);
-    if (got.pieces) l.grant = Math.max(0, l.grant - framesFor(got.size - got.pieces.got));
+    ended(l, got);
     got.line.set(`cancelado por ${l.nick}`, true);
     return;
   }
@@ -525,6 +533,7 @@ async function push(f, id, l, t) {
     while (!t.over && l.dc.bufferedAmount > QUEUED) await drained(l.dc);
     if (t.over) return;                           // refused, cancelled or gone meanwhile
     await sendTo(l, { t: "fd", id: f.id, d: b64url(bytes) });
+    if (l.dc.readyState !== "open") return;       // drop() says how it ended
     if (!t.over) progress(f, id, `${Math.floor(Math.min(at + PIECE, f.size) * 100 / f.size)}%`);
   }
   if (!t.over) progress(f, id, "enviado", true);
@@ -532,19 +541,49 @@ async function push(f, id, l, t) {
 
 // ---- receiving
 
+// `late`: pieces that may still come, sent before the other end knew. They are thrown away.
+function ended(l, f, late = 0) {
+  l.incoming.delete(f.id);
+  l.ended.set(f.id, late);
+  if (l.ended.size > MAX_ENDED) throw new Error("arquivos demais");
+  if (![...l.incoming.values()].some((x) => x.pieces) && ![...l.ended.values()].some((n) => n > 0)) l.grant = 0;
+}
+
+const held = new Map();       // line -> { size, saved }: files that arrived, still in memory
+
+function release(p) {
+  if (!held.delete(p)) return;
+  const save = p.querySelector(".save");
+  URL.revokeObjectURL(save.href);
+  save.replaceWith(el("span", "state", " · já saiu da memória"));
+}
+
+// Room for `size` more bytes: what was already saved goes first. What was not is never thrown away.
+function roomFor(size) {
+  let total = size;
+  for (const [, l] of links) for (const f of l.incoming.values()) if (f.pieces) total += f.size;
+  for (const h of held.values()) total += h.size;
+  for (const [p, h] of held) {
+    if (total <= MAX_HELD) break;
+    if (h.saved && performance.now() - h.saved > 5000) { release(p); total -= h.size; }     // the browser had time to copy it
+  }
+  return total <= MAX_HELD;
+}
+
 function fileOffered(id, l, f) {
-  if (l.incoming.has(f.id) || l.stopped.has(f.id)) throw new Error("arquivo repetido");
+  if (l.incoming.has(f.id) || l.ended.has(f.id) || outgoing.has(f.id)) throw new Error("arquivo repetido");
   if (l.incoming.size >= MAX_OFFERS) { sendTo(l, { t: "fn", id: f.id }); return; }
   l.incoming.set(f.id, f);
   const stop = (text) => () => {
     if (l.incoming.get(f.id) !== f) return;
-    l.incoming.delete(f.id);
-    l.stopped.add(f.id);                          // its pieces already on the way are dropped
+    ended(l, f, f.pieces ? f.pieces.left : 0);
     sendTo(l, { t: "fn", id: f.id });
     f.line.set(text, true);
   };
   f.line = fileLine("them", l.nick, f, button("receber", (ev) => {
     if (l.incoming.get(f.id) !== f || f.pieces) return;
+    if (!roomFor(f.size)) { status(`já há ${sizeText(MAX_HELD)} de arquivos nesta página: salve os que chegaram e tente de novo`, "err"); return; }
+    status("");
     f.pieces = new Pieces(f.size);
     l.grant += framesFor(f.size);
     sendTo(l, { t: "fy", id: f.id });
@@ -555,15 +594,18 @@ function fileOffered(id, l, f) {
 
 function piece(l, msg) {
   const f = l.incoming.get(msg.id);
-  if (!f && l.stopped.has(msg.id)) return;
+  const late = f ? 0 : l.ended.get(msg.id);
+  if (late > 0) { l.ended.set(msg.id, late - 1); return; }
   if (!f || !f.pieces) throw new Error("arquivo que ninguém aceitou");
   if (!f.pieces.add(msg.d)) { f.line.set(`${Math.floor(f.pieces.got * 100 / f.size)}%`); return; }
-  l.incoming.delete(f.id);
+  ended(l, f);
   f.line.set("recebido", true);
   // never as a page: a file opened from here would run as if it were this site
   const blob = new Blob(f.pieces.parts, { type: f.photo ? "image/jpeg" : "application/octet-stream" });
   const save = el("a", "save", "salvar");
-  save.href = f.line.p.dataset.url = URL.createObjectURL(blob);
+  save.href = URL.createObjectURL(blob);
+  held.set(f.line.p, { size: f.size, saved: 0 });
+  save.addEventListener("click", () => { held.get(f.line.p).saved = performance.now(); });
   save.download = f.name;
   f.line.p.append(save);
   if (f.photo) preview(f.line.p, blob).catch(() => {});

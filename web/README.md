@@ -273,7 +273,7 @@ offline entre navegador e terminal saem protegidos sem ninguém atualizar nada.
 ## Conversa sem servidor (`p2p/`)
 
 Uma segunda página, separada do cliente acima: **sem Python, sem
-servidor de chat, ~42 KB comprimida** (HTML, CSS e JavaScript em `p2p/`,
+servidor de chat, ~43 KB comprimida** (HTML, CSS e JavaScript em `p2p/`,
 publicada em `dist/p2p/`). Não fala com o servidor do crptochat nem com o protocolo dele:
 é uma conversa direta entre navegadores, por WebRTC, combinada por links.
 
@@ -348,7 +348,8 @@ aparelho que a câmera grava no arquivo ficam para trás. *Mandar arquivo* manda
   chega, e quem empurra bytes é cortado; cada pedaço tem que ter o tamanho exato; o nome
   perde pastas e caracteres invisíveis e mostra sempre a extensão; o arquivo nunca abre na página, só
   é salvo (como `application/octet-stream`). A foto só aparece se for um JPEG que declara até
-  2048×2048 px, conferido antes de o navegador a abrir. **Não há antivírus**: o que você salvar é por sua conta.
+  2048×2048 px, conferido antes de o navegador a abrir. No máximo 200 MB ficam
+  na memória: passando disso, sai o que já foi salvo, e o que não foi segura o próximo. **Não há antivírus**: o que você salvar é por sua conta.
 - Scripts e estilo ficam em `p2p/a/<hash>/`: o cache do navegador nunca mistura a
   página de um build com o código de outro.
 - Nenhuma mensagem fica guardada: fechar a aba encerra a conversa. No

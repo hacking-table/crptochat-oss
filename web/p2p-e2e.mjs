@@ -237,7 +237,7 @@ export async function p2pChecks({ origin, check }) {
     // not exist. The list stays bounded, and the links to nobody are dropped in
     // time, so the group still has room for real people.
     const host = await page();
-    const evil = await hostile("async function receive(id, l, data) {", `async function receive(id, l, data) {
+    const evil = await hostile("async function receive(id, l, data, granted) {", `async function receive(id, l, data, granted) {
       if (l.session.ready && !l.evil) {
         l.evil = true;
         // text that skips the sender's own cleaning: direction overrides, isolates, invisible
@@ -541,6 +541,35 @@ export async function p2pChecks({ origin, check }) {
     await a.ctx.close(); await b.ctx.close();
   };
 
+  // three people: one accepts, one refuses, both ways at once, and one leaves half way
+  const groupFiles = async (watch) => {
+    const a = await page(), b = await page(), c = await page();
+    watch(["ana", a.p], ["bia", b.p], ["caio", c.p]);
+    await connect(a, b, "ana", "bia");
+    await a.p.click("#more"); await a.p.waitForSelector("#more-panel:not([hidden])", { timeout: 20000 });
+    await c.p.goto(await a.p.inputValue("#more-link")); await c.p.fill("#join-nick", "caio"); await c.p.click("#join-go");
+    await c.p.waitForSelector("#reply:not([hidden])", { timeout: 20000 });
+    await a.p.fill("#more-in", await c.p.inputValue("#reply-link")); await a.p.click("#more-go");
+    for (const [p, n] of [[a.p, "caio"], [b.p, "caio"], [c.p, "bia"], [c.p, "ana"]]) await linked(p, n);
+    const one = randomBytes(3e6), two = randomBytes(3e6);
+    await pick(a.p, "file", "um.bin", one); await pick(b.p, "file", "dois.bin", two);
+    await said(b.p, "um\\.bin"); await said(c.p, "um\\.bin"); await said(a.p, "dois\\.bin"); await said(c.p, "dois\\.bin");
+    const of = (p, name, text) => p.locator("#log p", { hasText: name }).locator("button", { hasText: text }).click();
+    await of(c.p, "um.bin", "recusar"); await of(c.p, "dois.bin", "recusar");
+    await Promise.all([of(b.p, "um.bin", "receber"), of(a.p, "dois.bin", "receber")]);
+    await said(b.p, "recebido"); await said(a.p, "recebido");
+    check("p2p: grupo: arquivos nos dois sentidos ao mesmo tempo chegam inteiros",
+          sha((await saved(b.p)).bytes) === sha(one) && sha((await saved(a.p)).bytes) === sha(two));
+    await said(a.p, "bia: enviado"); await said(a.p, "caio: não quis");
+    await pick(a.p, "file", "tres.bin", randomBytes(20 * 1024 * 1024));
+    await said(b.p, "tres\\.bin"); await said(c.p, "tres\\.bin");
+    await of(b.p, "tres.bin", "receber"); await of(c.p, "tres.bin", "receber"); await said(c.p, "tres\\.bin[^a-z]*MB\\) · [1-9]\\d?%");
+    await c.p.close({ runBeforeUnload: true });
+    await said(b.p, "tres\\.bin[^a-z]*MB\\) · recebido"); await said(a.p, "bia: enviado · caio: saiu antes do fim");
+    check("p2p: grupo: quem sai no meio não atrapalha quem fica", true);
+    for (const x of [a, b, c]) await x.ctx.close();
+  };
+
   // members that do not follow the file messages
   const hostileFiles = async (watch) => {
     const say = 'sendTo(l, { t: "m", text });';
@@ -564,6 +593,52 @@ export async function p2pChecks({ origin, check }) {
     [h, x] = await meet('for (let i = 0; i < 9; i++) sendTo(l, { t: "f", id: "aaaaaaaaaaa" + i, name: "n" + i, size: 9 }); sendTo(l, { t: "m", text });');
     await said(h.p, "hostil: oi");
     check("p2p: ofertas demais não enchem a tela", await h.p.locator("#log .acts").count() === 3);
+    await end(h, x);
+    // the room given to an accepted file is for its pieces only, and only for as many as it has
+    [h, x] = await meet('sendTo(l, { t: "f", id: "aaaaaaaaaaaa", name: "a", size: 20000000 }); if (l.go) for (let i = 0; i < 400; i++) sendTo(l, { t: "m", text: "z" }); l.go = true;'
+      .replace("sendTo(l, { t: \"f\"", "if (!l.go) sendTo(l, { t: \"f\""));
+    await said(h.p, "arquivo a \\("); await press(h.p, "receber"); await said(h.p, "· 0%");
+    await x.p.fill("#text", "oi"); await x.p.press("#text", "Enter");
+    await said(h.p, "mensagens demais");
+    check("p2p: aceitar um arquivo não abre passagem para inundar de mensagens", true);
+    await end(h, x);
+    [h, x] = await meet(`if (!l.go) sendTo(l, { t: "f", id: "aaaaaaaaaaaa", name: "a", size: 30000 });
+      else for (let i = 0; i < 5; i++) sendTo(l, { t: "fd", id: "aaaaaaaaaaaa", d: "AAAA" }); l.go = true;`);
+    await said(h.p, "arquivo a \\("); await press(h.p, "receber"); await said(h.p, "· 0%"); await press(h.p, "cancelar");
+    await x.p.fill("#text", "oi"); await x.p.press("#text", "Enter");
+    await said(h.p, "arquivo que ninguém aceitou");
+    check("p2p: depois de cancelar, só os pedaços que já vinham são tolerados", true);
+    await end(h, x);
+    // an offer with the id of one of ours, or of one that ended
+    const echo = await hostile('  } else if (msg.t === "f") {', '  } else if (msg.t === "f") { sendTo(l, msg); return;');
+    h = await page();
+    watch(["dona", h.p], ["hostil", echo.p]);
+    await connect(h, echo, "dona", "hostil");
+    await pick(h.p, "file", "meu.txt", Buffer.from("oi"));
+    await said(h.p, "arquivo repetido");
+    check("p2p: oferta com o id de um arquivo nosso é recusada", true);
+    await end(h, echo);
+    [h, x] = await meet('for (const t of ["f", "fn", "f"]) sendTo(l, { t, id: "aaaaaaaaaaaa", name: "a", size: 9 });');
+    await said(h.p, "arquivo repetido");
+    check("p2p: id de um arquivo que já terminou não volta", true);
+    await end(h, x);
+    // little memory: what was not saved stays, and the next waits
+    h = await hostile("const MAX_HELD = 200 * 1024 * 1024;", "const MAX_HELD = 2500;"); x = await page();
+    watch(["dona", h.p], ["bia", x.p]);
+    await connect(h, x, "dona", "bia");
+    await linked(x.p, "dona");
+    for (const n of [1, 2]) {
+      await pick(x.p, "file", `m${n}.bin`, Buffer.alloc(1000, n));
+      await said(h.p, `m${n}\\.bin`); await press(h.p, "receber"); await said(h.p, `m${n}\\.bin[^m]*recebido`);
+    }
+    await pick(x.p, "file", "m3.bin", Buffer.alloc(1000, 3));
+    await said(h.p, "m3\\.bin"); await press(h.p, "receber");
+    await h.p.waitForFunction(() => /salve os que chegaram/.test(document.querySelector("#status").textContent));
+    const kept = await h.p.locator("#log .save").count();
+    await saved(h.p);                             // the last one, m2
+    await h.p.waitForTimeout(5200); await press(h.p, "receber"); await said(h.p, "m3\\.bin[^m]*recebido");
+    check("p2p: memória cheia: só sai o que já foi salvo", kept === 2 && /m2\.bin[^m]*já saiu da memória/.test(await logText(h.p))
+          && !/m1\.bin[^m]*já saiu/.test(await logText(h.p)));
     await end(h, x);
     // a member on the page from before files: it is not sent any
     h = await page(); x = await hostile("files: 1, ", "");
@@ -627,7 +702,7 @@ export async function p2pChecks({ origin, check }) {
     }
   };
   try {
-    await Promise.all([conversation, hostileMember, attacksAndEdges, filesFlow, hostileFiles, otherBrowser].map(run));
+    await Promise.all([conversation, hostileMember, attacksAndEdges, filesFlow, groupFiles, hostileFiles, otherBrowser].map(run));
   } finally {
     await browser.close();
   }

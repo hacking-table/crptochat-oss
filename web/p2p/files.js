@@ -41,6 +41,7 @@ export const framesFor = (size) => { const n = Math.ceil(size / PIECE); return n
 // The pieces of an accepted file. Every one has exactly the size it must have.
 export class Pieces {
   constructor(size) { this.size = size; this.got = 0; this.parts = []; }
+  get left() { return Math.ceil((this.size - this.got) / PIECE); }
   // true when it was the last one
   add(text) {
     const want = Math.min(PIECE, this.size - this.got);
@@ -54,16 +55,20 @@ export class Pieces {
 }
 
 // Width and height a JPEG declares, or null. Read before the browser decodes it: a
-// small file can declare an image that takes gigabytes of memory.
+// small file can declare an image that takes gigabytes of memory. Only the markers a
+// photo has before its size, each with a length, are followed: over any other one, the
+// browser and this function could go on from different places and read different sizes.
+const BEFORE_SIZE = (kind) => kind === 0xc4 || kind === 0xdb || kind === 0xdd || (kind >= 0xe0 && kind <= 0xef) || kind === 0xfe;
 export function jpegSize(bytes) {
   if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
   let at = 2;
   while (at + 9 <= bytes.length && bytes[at] === 0xff) {
     const kind = bytes[at + 1], length = (bytes[at + 2] << 8) | bytes[at + 3];
-    if (kind >= 0xc0 && kind <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(kind)) {
+    if (kind >= 0xc0 && kind <= 0xc2) {           // baseline, extended, progressive: what browsers open
+      if (length < 11 || at + 2 + length > bytes.length) return null;
       return { height: (bytes[at + 5] << 8) | bytes[at + 6], width: (bytes[at + 7] << 8) | bytes[at + 8] };
     }
-    if (kind < 0xc4 || kind === 0xda || kind === 0xff || length < 2) return null;   // the image data, or not a header
+    if (!BEFORE_SIZE(kind) || length < 2) return null;
     at += 2 + length;
   }
   return null;
