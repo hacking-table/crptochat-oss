@@ -220,12 +220,17 @@ export class Session {
   // channel keeps the order, so both ends change at the same frame. The new key mixes
   // the old root in: it is never weaker than the one before.
 
+  get due() {
+    return this.initiator && this.ready && !this.renewing &&
+      (this.sealed >= RENEW_COUNT || Date.now() - this.since >= RENEW_MS);
+  }
+
   // the first message of a renewal when one is due (I only), otherwise null
   async renewal() {
-    if (!this.initiator || !this.ready || this.renewing ||
-        (this.sealed < RENEW_COUNT && Date.now() - this.since < RENEW_MS)) return null;
+    if (!this.due) return null;
     this.renewing = true;
     await this.#keys();
+    this.asked = true;                // a k2 from before this answers nothing
     return { t: "k1", e: b64url(this.point), k: b64url(this.kem.publicKey) };
   }
 
@@ -233,7 +238,8 @@ export class Session {
   // reply to seal and send, or null when there is none.
   async control(msg) {
     if (!msg || !["k1", "k2", "k3"].includes(msg.t)) return undefined;
-    if (msg.t === (this.initiator ? "k2" : this.renewing ? "k3" : "k1") && (msg.t === "k1" || this.renewing)) {
+    if (msg.t === (this.initiator ? "k2" : this.renewing ? "k3" : "k1") && (msg.t === "k1" || this.renewing) &&
+        (msg.t !== "k2" || this.asked)) {
       if (msg.t === "k1") {
         const point = field(msg.e, POINT), kem = field(msg.k, KEM_PUB);
         await this.#keys();
@@ -247,6 +253,7 @@ export class Session {
         return reply;
       }
       if (msg.t === "k2") {
+        this.asked = false;
         const point = field(msg.e, POINT), ct = field(msg.c, KEM_CT);
         const shared = await this.#agree(this.pair, this.point, point);
         const salt = await hash("crptochat p2p v4 renew", this.point, this.kem.publicKey, point, ct);

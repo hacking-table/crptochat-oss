@@ -273,7 +273,7 @@ offline entre navegador e terminal saem protegidos sem ninguém atualizar nada.
 ## Conversa sem servidor (`p2p/`)
 
 Uma segunda página, separada do cliente acima: **sem Python, sem
-servidor de chat, ~35 KB comprimida** (HTML, CSS e JavaScript em `p2p/`,
+servidor de chat, ~43 KB comprimida** (HTML, CSS e JavaScript em `p2p/`,
 publicada em `dist/p2p/`). Não fala com o servidor do crptochat nem com o protocolo dele:
 é uma conversa direta entre navegadores, por WebRTC, combinada por links.
 
@@ -292,6 +292,11 @@ quem convidou, e cada par abre sua própria ligação direta (malha completa,
 até 12 pessoas): a combinação dessas ligações passa por quem convidou, mas as
 mensagens vão direto de cada um para cada um. Quem sai avisa os outros; a
 conversa continua enquanto houver duas pessoas.
+
+**Fotos e arquivos** (até 25 MB cada): vão pela mesma ligação e com a mesma cifra das
+mensagens, direto para cada pessoa, e só depois que ela clica em *receber*. *Mandar foto*
+desenha a imagem de novo (até 2048 px) e manda um JPEG novo: a localização, a data e o
+aparelho que a câmera grava no arquivo ficam para trás. *Mandar arquivo* manda o original, sem mudar nada.
 
 **Segurança:**
 
@@ -339,6 +344,12 @@ conversa continua enquanto houver duas pessoas.
   mensagens sem caracteres de controle, de direção (bidi) ou invisíveis; cada
   mensagem fica numa linha só, sem corridas de espaços, e o que não cabe na
   largura continua recuado (não dá para forjar a fala de outra pessoa).
+- Arquivos de outra pessoa (`p2p/files.js`): sem aceite, nada além do nome e do tamanho
+  chega, e quem empurra bytes é cortado; cada pedaço tem que ter o tamanho exato; o nome
+  perde pastas e caracteres invisíveis e mostra sempre a extensão; o arquivo nunca abre na página, só
+  é salvo (como `application/octet-stream`). A foto só aparece se for um JPEG que declara até
+  2048×2048 px, conferido antes de o navegador a abrir. No máximo 200 MB ficam
+  na memória: passando disso, sai o que já foi salvo, e o que não foi segura o próximo. **Não há antivírus**: o que você salvar é por sua conta.
 - Scripts e estilo ficam em `p2p/a/<hash>/`: o cache do navegador nunca mistura a
   página de um build com o código de outro.
 - Nenhuma mensagem fica guardada: fechar a aba encerra a conversa. No
@@ -359,12 +370,12 @@ Funciona instalada como app (manifesto e ícones, gerados por `icons.py`).
 um bit trocado em cada campo, repetição e reordenação, ML-KEM contra o OpenSSL, 20
 mil convites adulterados) e `p2p-e2e.mjs` (depois do build, e também dentro do
 `e2e.mjs`): conversa a dois, grupo de três, quem convidou sai e os outros seguem,
-membro hostil, mensagem sem cifra, inundação, emojis diferentes, 200 respostas
+fotos e arquivos (aceitar, recusar, parar no meio, bytes sem aceite, foto-bomba), membro hostil, mensagem sem cifra, inundação, emojis diferentes, 200 respostas
 aleatórias, convite vencido e inválido.
 
 ## Limitações conhecidas
 
-- Transferência P2P de arquivos e mensagens de voz não funcionam (precisam de
+- No cliente completo, transferência P2P de arquivos e mensagens de voz não funcionam (precisam de
   socket e de ffmpeg); arquivos pelo servidor devem funcionar, mas não testei.
 - `/update` não se aplica: quem atualiza é o site.
 - Não testado em Safari/iOS de verdade. A página p2p é testada em Firefox e Chromium;

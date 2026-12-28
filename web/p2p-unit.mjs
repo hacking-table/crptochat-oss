@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { EMOJI, Session, b64url, unb64url } from "./p2p/crypto.js";
 import { MAX_CANDIDATES, decode, encode, isId, randomId, sdpFingerprint } from "./p2p/signal.js";
 import { ml_kem768 } from "./p2p/kem.js";
+import { MAX_FILE, PIECE, Pieces, fileName, fitsScreen, framesFor, jpegSize, readOffer, sizeText } from "./p2p/files.js";
 import { cleanNick, cleanText, uniqueNick } from "./p2p/text.js";
 
 const ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"], fps = ["SHA-256 AA", "SHA-256 BB"];
@@ -379,4 +380,82 @@ test("mensagem: uma linha só, sem corrida de espaços, e o emoji inteiro", () =
 test("id de membro só é aceito como texto", () => {
   assert.ok(isId(randomId()));
   for (const v of [["aaaaaaaaaaaa"], { toString: () => "aaaaaaaaaaaa" }, null, 1e11, "aaaaaaaaaaaa\n", "curto"]) assert.ok(!isId(v));
+});
+
+test("nome de arquivo: sem pasta, sem truque de direção, e o fim sempre à vista", () => {
+  assert.equal(fileName("../../etc/passwd"), "_.._etc_passwd");
+  assert.equal(fileName("C:\\a\\b.txt"), "C__a_b.txt");
+  assert.equal(fileName(".bashrc"), "bashrc");
+  assert.equal(fileName("foto\u202Egpj.exe"), "fotogpj.exe");
+  const long = fileName("foto.jpg" + "a".repeat(300) + ".exe");
+  assert.ok(long.startsWith("foto.jpg") && long.endsWith(".exe") && long.length === 60, long);
+  for (const v of ["", " . ", "\u200B", null, 7, ["a"], { toString: () => "x" }, "a".repeat(1001)]) assert.equal(fileName(v), "arquivo");
+  assert.equal(sizeText(1536 * 1024), "1,5 MB");
+});
+
+test("oferta de arquivo: só com id, e tamanho dentro do limite", () => {
+  const id = randomId();
+  assert.deepEqual(readOffer({ id, name: "a.txt", size: 5, photo: 1 }), { id, name: "a.txt", size: 5, photo: false });
+  assert.equal(readOffer({ id, name: "x.html", size: 5, photo: true }).name, "foto.jpg");
+  assert.ok(readOffer({ id, name: "a", size: MAX_FILE }));
+  for (const size of [0, -1, 1.5, "5", NaN, null, undefined, MAX_FILE + 1, Infinity]) assert.throws(() => readOffer({ id, name: "a", size }), /inválido/);
+  assert.throws(() => readOffer({ id: ["aaaaaaaaaaaa"], name: "a", size: 5 }), /inválido/);
+});
+
+test("pedaços: cada um com o tamanho certo, e nada além do anunciado", () => {
+  const whole = new Uint8Array(2 * PIECE + 5).map((_, i) => i * 7), cut = (a, b) => b64url(whole.subarray(a, b));
+  const p = new Pieces(whole.length);
+  assert.equal(p.add(cut(0, PIECE)), false);
+  for (const bad of [cut(0, PIECE - 1), cut(0, 5), "", "!!!", null, ["AAAA"], "A".repeat(3 * PIECE)]) assert.throws(() => p.add(bad));
+  assert.equal(p.add(cut(PIECE, 2 * PIECE)), false);
+  assert.throws(() => p.add(cut(0, 6)));
+  assert.equal(p.add(cut(2 * PIECE, whole.length)), true);
+  assert.deepEqual(Buffer.concat(p.parts), Buffer.from(whole));
+  assert.throws(() => p.add(cut(0, 1)));
+  assert.throws(() => p.add(""));
+  assert.ok(framesFor(MAX_FILE) >= Math.ceil(MAX_FILE / PIECE) * 1.04);
+});
+
+test("um pedaço cabe numa mensagem da página", async () => {
+  const [I] = await shake(...pair());
+  assert.ok((await I.seal({ t: "fd", id: randomId(), d: b64url(new Uint8Array(PIECE).fill(255)) })).length < 24000);
+});
+
+test("tamanho declarado de um JPEG é lido antes de abrir a imagem", () => {
+  const sof = (w, h, kind = 0xc0) => [0xff, kind, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3, ...Array(9).fill(1)];
+  const app = (n) => [0xff, 0xe1, (n + 2) >> 8, (n + 2) & 255, ...Array(n).fill(0xff)];
+  const size = (...parts) => jpegSize(Uint8Array.from([0xff, 0xd8, ...parts.flat()]));
+  assert.deepEqual(size(app(300), sof(640, 480)), { width: 640, height: 480 });
+  assert.deepEqual(size([0xff, 0xc4, 0, 3, 0], sof(60000, 60000, 0xc2)), { width: 60000, height: 60000 });
+  assert.ok(fitsScreen({ width: 2048, height: 1 }));
+  for (const bad of [{ width: 2049, height: 1 }, { width: 1, height: 60000 }, { width: 0, height: 5 }, null]) assert.ok(!fitsScreen(bad));
+  assert.equal(size([0xff, 0xda, 0, 4, 0, 0], sof(1, 1)), null);
+  assert.equal(size([0xff, 0xe1, 0, 0], sof(1, 1)), null);
+  assert.equal(size(sof(1, 1).slice(0, 18)), null);
+  assert.equal(size([0xff, 0xc0, 0, 7, 8, 0, 1, 0, 1, 0, 0, 0]), null);
+  // a marker with no length before a huge size: read as if it had one, it leads to a
+  // small size put further on, where the browser never looks
+  const lead = [0x01, 0xff, ...Array.from({ length: 10 }, (_, i) => 0xd0 + i), 0xc8, 0xcc, 0xdc, 0xf0, 0x02];
+  for (const kind of lead) {
+    const bytes = new Uint8Array(65536);
+    bytes.set([0xff, 0xd8, 0xff, kind, ...sof(60000, 60000)]);
+    bytes.set(sof(10, 10), 2 + 2 + 0xffc0);
+    assert.equal(jpegSize(bytes), null, kind.toString(16));
+  }
+  assert.equal(jpegSize(new Uint8Array()), null);
+  assert.equal(jpegSize(new TextEncoder().encode("<svg xmlns='x' width='9' height='9'/>")), null);
+});
+
+test("renovação: um k2 antes de o k1 sair é recusado, e não estraga nada", async () => {
+  const [I, R] = await shake(...pair());
+  for (let i = 0; i < 50; i++) await R.open(await I.seal({ i }));
+  assert.ok(I.due && !R.due);
+  const making = I.renewal();
+  await assert.rejects(I.control({ t: "k2", e: "A".repeat(87), c: "A".repeat(1451) }), /fora de ordem/);
+  assert.ok(!I.due);
+  const k2 = await R.control(await R.open(await I.seal(await making)));
+  const k3 = await I.control(await I.open(await R.seal(k2)));
+  await R.control(await R.open(await I.seal(k3)));
+  assert.deepEqual(await R.open(await I.seal({ ok: 1 })), { ok: 1 });
+  await assert.rejects(I.control({ t: "k2" }), /fora de ordem/);
 });
