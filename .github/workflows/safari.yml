@@ -1,0 +1,63 @@
+name: safari
+# The serverless page (web/p2p/) in Apple's own browser: Safari on macOS and on a
+# simulated iPhone, each against Chromium (web/p2p-safari.mjs). Apart from web.yml
+# because Safari only runs on a Mac, and those runners may take long to start.
+on:
+  push:
+    branches: [main]      # a branch is tested once, by its pull request
+    paths: ["web/p2p/**", "web/p2p-safari.mjs", "web/build.py", "web/package-lock.json", ".github/workflows/safari.yml"]
+  pull_request:
+    paths: ["web/p2p/**", "web/p2p-safari.mjs", "web/build.py", "web/package-lock.json", ".github/workflows/safari.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: safari-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  safari:
+    name: safari
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.8"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.12.0"
+      - name: O que este Mac tem
+        run: |
+          sw_vers; xcodebuild -version || true
+          defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
+          xcrun simctl list runtimes; xcrun simctl list devices available | grep iPhone | tail -12
+      - name: Dependências e build
+        run: |
+          python web/fetch_vendor.py
+          cd web && npm ci --no-audit --no-fund --ignore-scripts
+          npx --no-install playwright install chromium
+          cd .. && python web/build.py
+      - name: Safari no macOS
+        run: |
+          sudo safaridriver --enable
+          mkdir -p "$RUNNER_TEMP/telas"
+          SHOTS="$RUNNER_TEMP/telas" node web/p2p-safari.mjs mac
+      - name: Safari no iPhone simulado
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/telas"
+          IPHONE=$(xcrun simctl list devices available -j | python -c '
+          import json, sys
+          found = [(r, d["udid"], d["name"]) for r, all in json.load(sys.stdin)["devices"].items() if ".iOS-" in r for d in all if d["name"].startswith("iPhone")]
+          print(max(found, key=lambda x: [int(n) for n in x[0].rsplit("iOS-")[1].split("-")])[1])')
+          export IPHONE
+          xcrun simctl boot "$IPHONE"; xcrun simctl bootstatus "$IPHONE" -b > /dev/null
+          xcrun simctl openurl "$IPHONE" http://localhost:1/ || true      # Safari open: its first start is slow
+          sleep 10
+          SHOTS="$RUNNER_TEMP/telas" node web/p2p-safari.mjs iphone
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: telas
+          path: ${{ runner.temp }}/telas
+          retention-days: 7

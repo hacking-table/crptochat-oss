@@ -473,7 +473,7 @@ async function preview(p, blob) {
   const image = await createImageBitmap(blob), c = el("canvas", "photo");
   const scale = Math.min(1, PREVIEW / Math.max(image.width, image.height));
   c.width = Math.max(1, Math.round(image.width * scale)); c.height = Math.max(1, Math.round(image.height * scale));
-  c.getContext("2d").drawImage(image, 0, 0, c.width, c.height);
+  pen(c).drawImage(image, 0, 0, c.width, c.height);
   image.close();
   c.setAttribute("role", "img");
   c.setAttribute("aria-label", "foto");
@@ -641,7 +641,7 @@ async function cleanPhoto(file) {
   const image = await createImageBitmap(file), scale = Math.min(1, MAX_SIDE / Math.max(image.width, image.height));
   const c = document.createElement("canvas");
   c.width = Math.max(1, Math.round(image.width * scale)); c.height = Math.max(1, Math.round(image.height * scale));
-  const g = c.getContext("2d");
+  const g = pen(c);
   g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
   g.drawImage(image, 0, 0, c.width, c.height);
   image.close();
@@ -705,11 +705,15 @@ $("quit").addEventListener("click", () => {
 
 // ------------------------------------------------------ copy, share, QR
 
+// Drawn without the graphics card: Safari on a Mac that has none to offer (a virtual one,
+// for instance) draws nothing on a canvas that asks for it, and gives no image back.
+const pen = (canvas) => canvas.getContext("2d", { willReadFrequently: true });
+
 function drawQr(canvas, text) {
   const { size, data } = qrEncode(text, { ecc: "L", border: 4 });
   const scale = Math.max(3, Math.floor(600 / size));
   canvas.width = canvas.height = size * scale;
-  const g = canvas.getContext("2d");
+  const g = pen(canvas);
   g.fillStyle = "#fff"; g.fillRect(0, 0, canvas.width, canvas.height);
   g.fillStyle = "#000";
   data.forEach((row, y) => row.forEach((on, x) => { if (on) g.fillRect(x * scale, y * scale, scale, scale); }));

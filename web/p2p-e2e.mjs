@@ -451,6 +451,17 @@ export async function p2pChecks({ origin, check }) {
       const real = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, "bufferedAmount").get;
       Object.defineProperty(RTCDataChannel.prototype, "bufferedAmount", { get() { return window.clogged ? 1e6 : real.call(this); } });
     });
+    // a Mac with no graphics card to offer: a canvas that asks for it gives nothing back
+    for (const x of [a, b]) await x.ctx.addInitScript(() => {
+      const get = HTMLCanvasElement.prototype.getContext, blob = HTMLCanvasElement.prototype.toBlob;
+      window.asked = [];
+      HTMLCanvasElement.prototype.getContext = function (kind, how) {
+        if (!this.soft && !(how && how.willReadFrequently)) window.asked.push(this.id || this.className || "foto");
+        this.soft = true;
+        return get.call(this, kind, how);
+      };
+      HTMLCanvasElement.prototype.toBlob = function (cb, ...v) { if (window.asked.length) cb(null); else blob.call(this, cb, ...v); };
+    });
     watch(["ana", a.p], ["bia", b.p]);
     await connect(a, b, "ana", "bia");
     await linked(b.p, "ana");
@@ -458,7 +469,7 @@ export async function p2pChecks({ origin, check }) {
     // a photo as a camera writes it: 3000x1500, with an EXIF block
     const plain = Buffer.from((await a.p.evaluate(() => {
       const c = document.createElement("canvas"); c.width = 3000; c.height = 1500;
-      const g = c.getContext("2d"); g.fillStyle = "#c03"; g.fillRect(0, 0, 3000, 1500);
+      const g = c.getContext("2d", { willReadFrequently: true }); g.fillStyle = "#c03"; g.fillRect(0, 0, 3000, 1500);
       return c.toDataURL("image/jpeg");
     })).split(",")[1], "base64");
     const exif = Buffer.from("Exif\0\0GPS-23.5505,-46.6333");
@@ -478,6 +489,8 @@ export async function p2pChecks({ origin, check }) {
           && photo.name === "foto.jpg" && size.width === 2048 && size.height === 1024, JSON.stringify({ ...size, name: photo.name }));
     const red = await b.p.evaluate(() => [...document.querySelector("#log canvas.photo").getContext("2d").getImageData(9, 9, 1, 1).data]);
     check("p2p: a foto aparece na conversa", red[0] > 180 && red[1] < 30 && await b.p.evaluate(() => document.querySelector("#log canvas.photo").width) === 1024, String(red));
+    const asked = [await a.p.evaluate(() => window.asked), await b.p.evaluate(() => window.asked)].flat();
+    check("p2p: QR code, foto e miniatura não dependem da placa de vídeo", asked.length === 0, asked.join());
     await pick(a.p, "photo", "x.jpg", Buffer.from("isto não é imagem"), "image/jpeg");
     await a.p.waitForFunction(() => /não abre essa imagem/.test(document.querySelector("#status").textContent));
     check("p2p: imagem que o navegador não abre não vai como foto", !/x\.jpg/.test(await logText(b.p)));
