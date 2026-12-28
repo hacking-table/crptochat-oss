@@ -105,20 +105,30 @@ async function connect(host, guest, origin) {
 const emoji = async (b) => {
   await until(b, "conferir", () => document.querySelector("#members .verify"));
   await click(b, "#members .verify");
-  return b.run(() => [...document.querySelectorAll("#check-emoji .name")].map((e) => e.textContent).join(" "));
+  return b.run(() => [...document.querySelectorAll("#check-emoji .name")].map((e) => e.textContent.trim()));
 };
 
-// `kind` "file": 1.5 MB of random bytes; "photo": a red PNG. Returns the hash of what went.
+// `kind` "file": 1.5 MB of random bytes; "photo": a red PNG, that the page turns into
+// the JPEG it sends. Returns the hash of what went.
 async function send(b, kind, name) {
   await b.run((k, n) => {
     window.sent = "";
-    const give = (blob) => blob.arrayBuffer().then((all) => crypto.subtle.digest("SHA-256", all)).then((h) => {
+    const note = (blob) => blob.arrayBuffer().then((all) => crypto.subtle.digest("SHA-256", all))
+      .then((h) => { window.sent = [...new Uint8Array(h)].join(); });
+    const give = (blob) => {
       const d = new DataTransfer(), input = document.querySelector(`#${k}-in`);
       d.items.add(new File([blob], n, { type: blob.type }));
       input.files = d.files;
+      if (k === "file") note(blob);
+      else {
+        const proto = HTMLCanvasElement.prototype, make = proto.toBlob;
+        proto.toBlob = function (done, ...how) {
+          proto.toBlob = make;
+          make.call(this, (jpeg) => { if (jpeg) note(jpeg); done(jpeg); }, ...how);
+        };
+      }
       input.dispatchEvent(new Event("change"));
-      window.sent = [...new Uint8Array(h)].join();
-    });
+    };
     if (k === "photo") {
       const c = document.createElement("canvas"); c.width = 2400; c.height = 1200;
       const g = c.getContext("2d", { willReadFrequently: true }); g.fillStyle = "#c03"; g.fillRect(0, 0, 2400, 1200);
@@ -150,20 +160,28 @@ async function talk(host, guest, origin) {
   const who = `${host.about} convida ${guest.about}`;
   await connect(host, guest, origin);
   const [one, two] = [await emoji(host), await emoji(guest)];
-  check(`${who}: mesmos seis emojis`, one === two && one.split(" ").length >= 6, `${one} / ${two}`);
+  check(`${who}: mesmos seis emojis`, one.length === 6 && one.every(Boolean) && one.join() === two.join(), `${one} / ${two}`);
+  await host.run(() => {                          // who invited starts each renewal, with a new pair of keys
+    const make = crypto.subtle.generateKey;
+    window.pairs = 0;
+    crypto.subtle.generateKey = function (...a) { window.pairs++; return make.apply(this, a); };
+  });
   for (let i = 0; i < 60; i++) await say(host, `m${i}.`);         // past a key renewal
   await said(guest, "m59."); await say(guest, "volta"); await said(host, "bia: volta");
-  check(`${who}: mensagens nos dois sentidos, com troca de chave`, true);
+  const lines = await guest.run(() => [...document.querySelectorAll("#log .them")].map((p) => p.lastChild.data).join(" "));
+  const pairs = await host.run(() => window.pairs);
+  check(`${who}: mensagens nos dois sentidos, todas e em ordem`, lines === Array.from({ length: 60 }, (_, i) => `m${i}.`).join(" "), `${lines.length}`);
+  check(`${who}: a chave foi trocada no caminho`, pairs >= 1, `${pairs} vez`);
   for (const [from, to, nick] of [[host, guest, "ana"], [guest, host, "bia"]]) {
     const sent = await send(from, "file", `de ${nick}.bin`);
     check(`${who}: arquivo de ${nick} chega inteiro`, await receive(to, `${nick}: arquivo de ${nick}.bin`) === sent);
-    await send(from, "photo", "x.png");
-    await receive(to, `${nick}: foto (`);
+    const jpeg = await send(from, "photo", "x.png");
+    check(`${who}: foto de ${nick} chega inteira`, await receive(to, `${nick}: foto (`) === jpeg);
     const [width, red] = await until(to, "foto na tela", () => {
       const c = [...document.querySelectorAll("#log .them canvas.photo")].pop();
       return c && [c.width, [...c.getContext("2d").getImageData(9, 9, 1, 1).data]];
     });
-    check(`${who}: foto de ${nick} aparece`, width === 1024 && red[0] > 170 && red[1] < 60, `${width} ${red}`);
+    check(`${who}: foto de ${nick} aparece`, width === 1024 && red[0] > 170 && red[1] < 60 && red[2] < 100 && red[3] === 255, `${width} ${red}`);
   }
 }
 

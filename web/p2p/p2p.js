@@ -646,6 +646,7 @@ async function cleanPhoto(file) {
   g.drawImage(image, 0, 0, c.width, c.height);
   image.close();
   const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.85));
+  c.width = c.height = 0;                         // its memory goes back now: an iPhone has little for canvases
   if (!blob) throw new Error("sem imagem");
   return blob;
 }

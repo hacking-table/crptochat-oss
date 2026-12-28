@@ -5,14 +5,16 @@ name: safari
 on:
   push:
     branches: [main]      # a branch is tested once, by its pull request
-    paths: ["web/p2p/**", "web/p2p-safari.mjs", "web/build.py", "web/package-lock.json", ".github/workflows/safari.yml"]
+    paths: ["web/p2p/**", "web/p2p-safari.mjs", "web/build.py", "web/fetch_vendor.py", "web/vendor.lock.json",
+            "web/package-lock.json", ".github/workflows/safari.yml"]
   pull_request:
-    paths: ["web/p2p/**", "web/p2p-safari.mjs", "web/build.py", "web/package-lock.json", ".github/workflows/safari.yml"]
+    paths: ["web/p2p/**", "web/p2p-safari.mjs", "web/build.py", "web/fetch_vendor.py", "web/vendor.lock.json",
+            "web/package-lock.json", ".github/workflows/safari.yml"]
 permissions:
   contents: read
 concurrency:
-  group: safari-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: safari-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   safari:
     name: safari
