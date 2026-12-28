@@ -10,8 +10,28 @@ checkout mais antigo (do #30, por exemplo) antes de mudar qualquer coisa.
 **Bootstrap inicial (uma vez):**
 
 ```sh
-cd /opt/crptochat && git fetch origin && git checkout main
+cd /opt/crptochat
+sudo git fetch origin main && sudo git checkout --detach origin/main
 sudo sh packaging/crptochat-bootstrap.sh
+```
+
+Não use `git checkout main`: a `main` local da VM não acompanha o GitHub (cada deploy
+põe o checkout no commit da RELEASE) e pode estar meses atrás.
+
+**Atualizar o script de deploy:** o deploy não troca o próprio script em
+`/usr/local/sbin`. Quando o `packaging/crptochat-deploy.sh` mudar, instale-o de novo:
+
+```sh
+cd /opt/crptochat
+sudo git fetch origin main && sudo git checkout --detach origin/main
+sudo install -m 755 packaging/crptochat-deploy.sh /usr/local/sbin/crptochat-deploy.new
+sudo mv -f /usr/local/sbin/crptochat-deploy.new /usr/local/sbin/crptochat-deploy
+```
+
+**Deploy à mão:**
+
+```sh
+sudo env SSH_ORIGINAL_COMMAND=vX.Y.Z /usr/local/sbin/crptochat-deploy; echo "rc=$?"
 ```
 
 Antes de mudar qualquer coisa, o bootstrap copia tudo o que pode tocar para
@@ -52,12 +72,22 @@ contêiner do servidor não é recriado no bootstrap, então a 7777 e o PIN não
 1. Lê o `deploy.state` **por parsing** (`sed -n 's/^chave=//p'`), nunca com `.`:
    `prev_tag`, `tls_pin`, `built`, `commit`, cada um validado. Sem o arquivo, deriva
    tag e PIN do contêiner em execução (validados) ou aborta antes de mudar qualquer coisa.
-2. Confere que o volume de dados e a rede `crptochat` existem (a rede é do bootstrap).
+2. Confere que o volume de dados e a rede `crptochat` existem (a rede é do bootstrap) e que
+   a **porta 7777 está livre para o servidor**: nenhum outro contêiner a publica e, se o
+   `crptochat` não estiver nela, nenhum processo da máquina a usa. Se estiver ocupada, o
+   deploy para com rc 1 sem alterar nada. O nome do contêiner fica só no log do deploy.
+   A conferência se repete logo antes de recriar o servidor.
 3. Baixa `RELEASE` + `RELEASE.sig` do **crptochat-client** (não usa tags no crptochat-oss)
    e confere assinatura, versão = tag pedida, `commit` ancestral de `origin/main`. Recusa
    downgrade e uma RELEASE da **mesma tag** com `built` mais antigo que o publicado.
 4. **Snapshot obrigatório** (se falhar, nada começa): ID da imagem em uso, compose,
-   `git rev-parse HEAD` de `/opt/crptochat` e `deploy.state`.
+   `git rev-parse HEAD` de `/opt/crptochat` e `deploy.state`. A imagem em uso, se
+   o servidor responde com o PIN certo, ganha o nome `crptochat-server:ultima-boa`: o
+   build tira dela o nome `crptochat-server`, e sem nome ela pode sumir. Se ela já não
+   existir, o deploy não começa, porque não teria como voltar atrás. Com o servidor fora
+   do ar, a `:ultima-boa` não é trocada, porque o contêiner pode ser o resto de um deploy
+   que falhou. A restauração usa sempre a `:ultima-boa`, e um deploy que dá certo passa o
+   nome para a imagem nova.
 5. Backup do volume, `git checkout` do commit da RELEASE, e então **staging**: cliente web,
    binários (só nomes da lista fechada `DOWNLOAD_ASSET_NAMES`), páginas e compose, tudo
    baixado e conferido contra o SHA-256 da RELEASE, com `755`/`644` antes de publicar.

@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess  # nosec B404
 import sys
@@ -43,6 +44,7 @@ PIN = "ab" * 32
 SHORT_PIN = "abab…abab"
 OTHER_PIN = "cd" * 32
 OLD_IMAGE = "sha256:" + "0" * 64
+GOOD_IMAGE = "crptochat-server:ultima-boa"
 TEMPLATE = (ROOT / "docker-compose.isolated.yml").read_text()
 # what #31 left live on the VM: the network managed by the server's compose
 OLD_COMPOSE = re.sub(r"\nnetworks:\n.*\Z", "\nnetworks:\n  crptochat:\n    name: crptochat\n\nvolumes:\n"
@@ -65,8 +67,24 @@ case "$1" in
   port)
     [ -f "$S/attached" ] && echo "0.0.0.0:7777"
     exit 0 ;;
+  ps)
+    [ -n "${PS_FAILS:-}" ] && exit 1
+    [ -f "$S/attached" ] && echo crptochat
+    echo crptochat-caddy
+    [ -z "${OTHER_PORTS:-}" ] || echo outro
+    [ -z "${TAKEN_DURING_BUILD:-}" ] || ! grep -q ' build' "$S/calls.log" || echo outro
+    exit 0 ;;
   inspect)
+    if [ -n "${NO_CONTAINER:-}" ] && [ ! -f "$S/ups.log" ]; then
+      case "$*" in *" crptochat"|*" crptochat "*) exit 1 ;; esac
+    fi
     case "$*" in
+      *NetworkSettings.Ports*.HostConfig.PortBindings*)
+        case "$*" in
+          *" outro") echo "${OTHER_PORTS:-7777/tcp=7777 }" ;;
+          *crptochat-caddy) echo "443/tcp=443 80/tcp=80 7777/tcp= " ;;
+          *) echo "7777/tcp=7777 " ;;
+        esac ;;
       *NetworkSettings.Networks*) [ -f "$S/attached" ] && printf 'crptochat '; echo ;;
       *RestartCount*)
         n=$(cat "$S/restart_reads" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$S/restart_reads"
@@ -84,9 +102,20 @@ case "$1" in
     exit 0 ;;
   exec) echo "${CONTAINER_VERSION:-$(cat "$S/running_version")}"; exit 0 ;;
   tag)
+    good=crptochat-server:ultima-boa
+    [ -z "${IMAGE_GONE:-}" ] || exit 1
+    if [ "$2" = $good ] && [ ! -f "$S/good" ]; then exit 1; fi
+    # an image that lost its only name in the build is collected
+    if [ -n "${COLLECT_UNNAMED:-}" ] && grep -q ' build' "$S/calls.log" \
+        && [ "$2" != $good ] && [ "$2" != crptochat-server ]; then exit 1; fi
     echo "$2 $3" >> "$S/tags.log"
-    [ "$2" = "$(cat "$S/image_id")" ] && echo 9.8.0 > "$S/image_version"
+    v=9.8.0                                             # image_id: the old image, or what a failed deploy left
+    [ -z "${CONTAINER_IS_BROKEN:-}" ] || v=quebrada
+    [ "$2" != $good ] || v=$(cat "$S/good")
+    [ "$2" != crptochat-server ] || v=$(cat "$S/image_version")
+    case "$3" in $good) echo "$v" > "$S/good" ;; crptochat-server) echo "$v" > "$S/image_version" ;; esac
     exit 0 ;;
+  image) [ -f "$S/good" ]; exit ;;
   run)
     case "$*" in
       *"--network crptochat"*) [ -f "$S/attached" ] && [ "${FAIL_AT:-}" != ws ] && exit 0; exit 1 ;;
@@ -320,7 +349,7 @@ def assert_restored(vm, site_before, compose_inode=None):
     assert tree(vm["site"]) == site_before                                      # site: index, downloads, web
     assert not list(vm["site"].rglob(".*.prev")) and not list(vm["site"].rglob(".*.new"))
     tags = (vm["stub"] / "tags.log").read_text().split("\n")
-    assert f"{OLD_IMAGE} crptochat-server" in tags                              # image tag back to the old image
+    assert f"{OLD_IMAGE} {GOOD_IMAGE}" in tags and f"{GOOD_IMAGE} crptochat-server" in tags   # back to the old image
     assert vm["state"].read_text() == f"prev_tag=v9.8.0\ntls_pin={PIN}\n"      # state not advanced
     assert git(vm["repo"], "rev-parse", "HEAD") == vm["old_commit"]             # I2: HEAD back
     assert git(vm["repo"], "symbolic-ref", "HEAD") == "refs/heads/main"         # on main, not detached
@@ -458,6 +487,129 @@ def test_no_network_no_deploy(vm):
     assert "compose" not in calls(vm)
 
 
+# ------------------------------------------------------------ 7777 taken, old image gone
+
+def test_7777_taken_by_another_container_stops_before_anything(vm):
+    """The deploy of 1.22.2: another container held 7777. The server was stopped, the
+    new one could not bind, and neither could the old one on the restore (rc 3)."""
+    site_before = tree(vm["site"])
+    r = deploy(vm, other_ports="80/tcp=8080 7777/tcp=7777 ")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "ocupada por outro contêiner" in r.stdout and "nada foi alterado" in r.stderr
+    assert "outro" not in r.stdout.replace("outro contêiner", "")               # the name: only in the log file
+    assert "pelo contêiner outro" in log_text(vm)
+    assert "compose" not in calls(vm) and not (vm["stub"] / "tags.log").exists()
+    assert server_up(vm) and tree(vm["site"]) == site_before
+    assert git(vm["repo"], "rev-parse", "HEAD") == vm["old_commit"]
+
+
+def test_7777_taken_during_the_build_does_not_stop_the_server(vm):
+    site_before, compose_inode = tree(vm["site"]), vm["compose"].stat().st_ino
+    r = deploy(vm, taken_during_build="1")
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out
+    assert "porta 7777 ocupada: abortado sem tocar no servidor" in out
+    assert ups(vm) == [] and "servidor não foi tocado pelo deploy e segue no ar" in out
+    assert_restored(vm, site_before, compose_inode)
+
+
+@pytest.mark.parametrize("ports", ["7777/tcp=17777 ", "80/tcp=77770 ", "7777/udp=7777 ", "7777/tcp= "])
+def test_other_ports_of_other_containers_do_not_matter(vm, ports):
+    r = deploy(vm, other_ports=ports)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_no_answer_about_the_port_is_not_a_free_port(vm):
+    r = deploy(vm, ps_fails="1")
+    assert r.returncode == 1 and "docker ps falhou" in r.stdout
+    assert "compose" not in calls(vm)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_7777_taken_by_a_process_of_the_machine(vm, host):
+    """The server is not on 7777 and something that is not a published container port is."""
+    try:
+        taken = socket.create_server((host, 7777), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
+    except OSError as exc:
+        pytest.skip(f"7777 indisponível nesta máquina: {exc}")
+    with taken:
+        assert deploy(vm).returncode == 0                                       # the server's own 7777: fine
+        (vm["stub"] / "attached").unlink()
+        (vm["stub"] / "calls.log").unlink()
+        r = deploy(vm)
+    assert r.returncode == 1 and "outro processo da máquina" in r.stdout, r.stdout + r.stderr
+    assert "compose" not in calls(vm)
+
+
+def test_the_running_image_survives_the_build(vm):
+    """The build takes the name away from the running image; without another name it
+    may be collected and the restore fails."""
+    site_before = tree(vm["site"])
+    r = deploy(vm, fail_at="health", collect_unnamed="1")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "estado anterior restaurado" in r.stderr
+    assert_restored(vm, site_before)
+
+
+def test_no_image_to_go_back_to_no_deploy(vm):
+    r = deploy(vm, image_gone="1")
+    assert r.returncode == 1 and "não há como voltar atrás" in r.stderr
+    assert "compose" not in calls(vm) and server_up(vm)
+
+
+def server_down(vm):
+    try:                                                  # the script now looks at this machine's own 7777
+        socket.create_server(("0.0.0.0", 7777)).close()   # nosec B104
+    except OSError as exc:
+        pytest.skip(f"7777 ocupada nesta máquina: {exc}")
+    (vm["stub"] / "attached").unlink()
+
+
+@pytest.mark.parametrize("left", ["container_is_broken", "no_container"])
+def test_after_a_failed_restore_the_next_one_goes_back_to_the_good_image(vm, left):
+    """rc 3 leaves the new, broken container, or none. Another deploy that fails must
+    go back to the last image that served, not to what it found."""
+    server_down(vm)
+    (vm["stub"] / "good").write_text("9.8.0\n")
+    r = deploy(vm, fail_at="health", **{left: "1"})
+    assert r.returncode == 1 and "estado anterior restaurado" in r.stderr, r.stdout + r.stderr
+    assert "volta para " + GOOD_IMAGE in r.stdout
+    assert (vm["stub"] / "running_version").read_text() == "9.8.0\n"
+    assert (vm["stub"] / "good").read_text() == "9.8.0\n"
+
+
+def test_a_server_down_with_no_good_image_keeps_the_containers(vm):
+    server_down(vm)
+    r = deploy(vm, fail_at="health", collect_unnamed="1")
+    assert r.returncode == 1 and "guardada a imagem do contêiner" in r.stdout, r.stdout + r.stderr
+    assert (vm["stub"] / "running_version").read_text() == "9.8.0\n"
+
+
+def test_a_server_down_with_no_image_at_all_can_still_be_deployed(vm):
+    """Nothing to protect: refusing would leave no way to bring it back."""
+    server_down(vm)
+    r = deploy(vm, no_container="1")
+    assert r.returncode == 0 and "não há imagem para voltar atrás" in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("image,good", [("crptochat-server:latest", GOOD_IMAGE),
+                                        ("reg.ex:5000/crptochat", "reg.ex:5000/crptochat:ultima-boa")])
+def test_the_image_setting_may_come_with_a_tag(vm, image, good):
+    deploy(vm, crptochat_image=image)
+    assert f"tag {OLD_IMAGE} {good}\n" in calls(vm)
+
+
+def test_an_old_checkout_says_what_to_do(vm):
+    """`git checkout main` on the VM left a deploy_lib.py that did not print `built`."""
+    lib = vm["repo"] / "packaging" / "deploy_lib.py"
+    text = lib.read_text()
+    assert text.count("print(f\"built={info['built']}\")") == 1
+    lib.write_text(text.replace("print(f\"built={info['built']}\")", "pass"))
+    r = deploy(vm)
+    assert r.returncode == 1 and "git checkout --detach origin/main" in r.stderr
+    assert "compose" not in calls(vm)
+
+
 # ------------------------------------------------------------ good path, order
 
 def test_a_good_release_is_deployed_in_order_and_published_readable(vm):
@@ -478,7 +630,9 @@ def test_a_good_release_is_deployed_in_order_and_published_readable(vm):
     assert stat.S_IMODE(vm["compose"].stat().st_mode) == 0o644
     assert not list(site.rglob(".*.prev")) and not list(site.parent.glob(".*.prev"))
     assert not list(vm["compose"].parent.glob(".*"))
-    assert not (vm["stub"] / "tags.log").exists()                               # no rollback
+    # the old image is kept, then the name goes to the new one; no rollback
+    assert (vm["stub"] / "tags.log").read_text() == f"{OLD_IMAGE} {GOOD_IMAGE}\ncrptochat-server {GOOD_IMAGE}\n"
+    assert (vm["stub"] / "good").read_text() == "9.9.0\n"
     # I4: staging -> dry-run -> up -> health (+ WebGate) -> site
     log = log_text(vm)
     c = calls(vm)

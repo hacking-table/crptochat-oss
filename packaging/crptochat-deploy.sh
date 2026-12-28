@@ -25,6 +25,11 @@ CONTAINER=${CRPTOCHAT_CONTAINER:-crptochat}
 SERVICE=server
 NETWORK=crptochat
 IMAGE=${CRPTOCHAT_IMAGE:-crptochat-server}
+# the last image proven to serve (see keep_good_image); IMAGE may come with a tag
+case "${IMAGE##*/}" in
+  *:*) GOOD_IMAGE=${IMAGE%:*}:ultima-boa ;;
+  *) GOOD_IMAGE=${IMAGE}:ultima-boa ;;
+esac
 DATA_VOLUME=${CRPTOCHAT_DATA_VOLUME:-crptochat-setup_crptochat-data}
 CLIENT_REPO=${CRPTOCHAT_CLIENT_REPO:-hacking-table/crptochat-client}
 SITE_ROOT=${CRPTOCHAT_SITE_ROOT:-/opt/crptochat-site}
@@ -204,6 +209,50 @@ ensure_network() {
   fi
 }
 
+# 7777 must be free for the server BEFORE it is stopped: otherwise the new container
+# cannot start, and neither can the old one on the restore (rc 3). Two looks: the
+# other containers' published ports and, when the server itself is not publishing
+# 7777, a bind on the host (another process, or a container on the host's network).
+# The holder's name goes to the log file only: stdout is the public Actions log.
+# HostConfig too: a container between two restarts has nothing in NetworkSettings.
+# A server already publishing 7777 needs no bind: the new container asks docker for
+# the same addresses, and nobody else can hold them meanwhile.
+# Inline python, not deploy_lib: this runs before REPO_DIR is on the release's commit.
+port_free() {
+  names=$(docker ps --format '{{.Names}}') || { log "porta 7777: docker ps falhou"; return 1; }
+  for name in $names; do
+    [ "$name" != "$CONTAINER" ] || continue
+    published=$(docker inspect --format \
+      '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}}={{.HostPort}} {{end}}{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{$p}}={{.HostPort}} {{end}}{{end}}' "$name" 2>/dev/null) \
+      || continue        # gone since the ps
+    for item in $published; do
+      case "$item" in
+        */tcp=7777)
+          log_file "porta 7777 publicada pelo contêiner ${name}"
+          log "porta 7777 ocupada por outro contêiner (o nome está no log do deploy, em ${LOG_DIR})"
+          return 1 ;;
+      esac
+    done
+  done
+  [ -z "$(docker port "$CONTAINER" 7777/tcp 2>/dev/null)" ] || return 0
+  if ! python3 -c '
+import errno, socket, sys
+for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind((host, 7777))
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            sys.exit(1)
+'; then
+    log "porta 7777 ocupada por outro processo da máquina (veja com: ss -ltnp 'sport = :7777')"
+    return 1
+  fi
+}
+
 tls_pin_from_logs() {
   docker logs "$CONTAINER" 2>&1 | tr -d '\033' | grep -oE '[0-9a-f]{64}' | head -n 1
 }
@@ -336,6 +385,27 @@ publish_restore_prevs() {
 # Everything the restore needs, or the deploy does not start: image ID, compose,
 # git HEAD of REPO_DIR, deploy.state. The site is not copied: it is restored by
 # rename from the .prev copies.
+# GOOD_IMAGE always names the image of deploy.state's version, so the restore has one
+# place to go back to:
+# - here, the running image takes the name if the server really serves. The build
+#   takes the name $IMAGE away from it, and an image with no name may be collected;
+# - a server that is down or missing may be what a failed deploy left: the name stays;
+# - a deploy that passed the health check gives the name to the new image.
+keep_good_image() {
+  pin=$1
+  img=$(cat "$SNAP_DIR/image_id")
+  if [ -n "$img" ] && verify_server "$pin"; then
+    to_log docker tag "$img" "$GOOD_IMAGE" \
+      || fail "snapshot: a imagem do servidor em uso não existe mais; sem ela não há como voltar atrás"
+  elif docker image inspect "$GOOD_IMAGE" >/dev/null 2>&1; then
+    log "snapshot: o servidor não está no ar; se o deploy falhar, volta para ${GOOD_IMAGE}"
+  elif [ -n "$img" ] && to_log docker tag "$img" "$GOOD_IMAGE"; then
+    log "snapshot: o servidor não está no ar e não há ${GOOD_IMAGE}; guardada a imagem do contêiner"
+  else
+    log "snapshot: o servidor não está no ar e não há imagem para voltar atrás"
+  fi
+}
+
 snapshot_create() {
   SNAP_DIR="${DEPLOY_TMP}/snap"
   mkdir -p "$SNAP_DIR" || fail "snapshot: não foi possível criar ${SNAP_DIR}"
@@ -357,6 +427,7 @@ snapshot_create() {
   if [ -f "$STATE_FILE" ]; then
     cp "$STATE_FILE" "$SNAP_DIR/deploy.state" || fail "snapshot: deploy.state"
   fi
+  keep_good_image "$1"
   log "snapshot do estado atual gravado"
 }
 
@@ -617,6 +688,7 @@ restore_server() {
     compose_with "$staged" up -d --no-build --force-recreate "$SERVICE" || log "restore: force-recreate falhou"
     verify_server "$pin" && return 0
   fi
+  port_free || true          # says so if that is why
   return 1
 }
 
@@ -627,10 +699,7 @@ snapshot_restore() {
   old_head=$(cat "$SNAP_DIR/git_head")
   (umask 022; cd "$REPO_DIR" && git checkout -q main && git reset -q --hard "$old_head") \
     || log "restore: git de ${REPO_DIR} não voltou para ${old_head}"
-  if [ -s "$SNAP_DIR/image_id" ]; then
-    img=$(cat "$SNAP_DIR/image_id")
-    docker tag "$img" "$IMAGE" || log "restore: não foi possível retag da imagem $img"
-  fi
+  docker tag "$GOOD_IMAGE" "$IMAGE" || log "restore: ${GOOD_IMAGE} não existe; ${IMAGE} fica como está"
   if [ -f "$SNAP_DIR/deploy.state" ]; then
     cp "$SNAP_DIR/deploy.state" "$STATE_FILE"
   fi
@@ -661,6 +730,7 @@ deploy_body() {
     smoke_test_image "$version"
     # 2. compose's plan, before anything is stopped
     dry_run_guard "$staged" || fail "dry-run: abortado sem tocar no servidor"
+    port_free || fail "porta 7777 ocupada: abortado sem tocar no servidor"      # again: the build takes minutes
     # 3. the server
     publish_file_begin "$staged" "$COMPOSE_FILE"
     : > "${DEPLOY_TMP}/touched"
@@ -695,6 +765,7 @@ main() {
   log "deploy solicitado: ${new_tag} (anterior: ${old_tag:-nenhum})"
   ensure_volume
   ensure_network
+  port_free || fail "a porta 7777 não está livre para o ${CONTAINER}; nada foi alterado"
 
   if [ -n "$old_tag" ] && tag_gt "$old_tag" "$new_tag"; then
     fail "recusa downgrade: ${new_tag} é mais antiga que ${old_tag}"
@@ -706,12 +777,13 @@ main() {
   verify_release_precheck "$new_tag" "$manifest_dir"
   commit=$(sed -n 's/^commit=//p' "${manifest_dir}/verified.txt")
   built=$(sed -n 's/^built=//p' "${manifest_dir}/verified.txt")
-  printf '%s\n' "$built" | grep -Eqx '[0-9]{1,12}' || fail "RELEASE sem built"
+  printf '%s\n' "$built" | grep -Eqx '[0-9]{1,12}' \
+    || fail "deploy_lib.py antigo em ${REPO_DIR} (não informa o built); atualize com: git fetch origin main && git checkout --detach origin/main"
   if [ "$new_tag" = "$old_tag" ] && [ -n "${state_built:-}" ] && [ "$built" -lt "$state_built" ]; then
     fail "recusa RELEASE de ${new_tag} mais antiga (built ${built}) que a publicada (built ${state_built})"
   fi
 
-  snapshot_create
+  snapshot_create "$pin_before"
   # The body runs in the background and main waits for it: a signal interrupts
   # the wait right away (the trap stops the body and the restore runs). It is not
   # called under ||, &&, if or !: in dash (the VM's /bin/sh) a function called in
@@ -729,6 +801,7 @@ main() {
   set -e
   if [ "$rc" -eq 0 ]; then
     write_state "$new_tag" "$pin_before" "$built" "$commit"
+    to_log docker tag "$IMAGE" "$GOOD_IMAGE" || log "não foi possível nomear ${GOOD_IMAGE}"
     publish_discard_prevs
     log "deploy ${new_tag} concluído (PIN $(short_pin "$pin_before"))"
     exit 0
