@@ -199,9 +199,10 @@ const origin = `http://localhost:${site.address().port}`;
 const server = spawn("safaridriver", ["-p", String(PORT)], { stdio: "inherit" });
 let apple, other;
 try {
-  for (let i = 0; ; i++) { try { await driver("GET", "/status"); break; } catch (err) { if (i > 40) throw err; await sleep(250); } }
+  // with the simulated iPhone just started, the Mac is slow: it has passed 10 s
+  for (let i = 0; ; i++) { try { await driver("GET", "/status"); break; } catch (err) { if (i === 90 || server.exitCode !== null || server.signalCode) throw new Error("o safaridriver não abriu: " + (err.cause?.code ?? err.message)); await sleep(1000); } }
   for (let i = 1; !apple; i++) {                  // the first start of a simulated iPhone may take too long
-    try { apple = await safari(); } catch (err) { if (i === 3) throw err; console.log(`--   tentativa ${i}: ${err.message}`); await sleep(5000); }
+    try { apple = await safari(); } catch (err) { if (i === 6) throw err; console.log(`--   tentativa ${i}: ${err.message}`); await sleep(5000); }
   }
   other = await chrome();
   console.log(`--   ${apple.about} com ${other.about}`);
