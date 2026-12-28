@@ -95,6 +95,9 @@
     <div id="log" role="log" aria-live="polite"></div>
     <form id="send" action="#"><input id="text" maxlength="4000" autocomplete="off" placeholder="mensagem"
                                       aria-label="mensagem"><button type="submit">enviar</button></form>
+    <div class="buttons"><button type="button" id="photo" class="ghost">mandar foto</button>
+      <button type="button" id="file" class="ghost">mandar arquivo</button>
+      <input type="file" id="photo-in" accept="image/*" hidden><input type="file" id="file-in" hidden></div>
     <div class="buttons"><button type="button" id="more" class="ghost">convidar mais alguém</button>
       <button type="button" id="quit" class="ghost">sair e apagar</button></div>
     <section id="more-panel" class="panel" hidden>
@@ -137,6 +140,10 @@
       Quem tentar acertar por sorte tem uma chance em 68 bilhões por conexão.</p>
     <p class="hint"><b>Em grupo</b> (até 12), cada um se liga direto a cada um. Quem te apresentou repassou os dados
       dessas ligações: confira cada pessoa. Uma mensagem só chega a quem tem ligação direta com quem a mandou.</p>
+    <p class="hint"><b>Fotos e arquivos</b> (até 25 MB) vão pela mesma ligação cifrada, e só depois que a outra pessoa
+      aceita. <b>Mandar foto</b> tira a localização, a data e o modelo do aparelho; <b>mandar arquivo</b> manda o
+      original, sem mudar nada. O que chega só vai para o aparelho se você salvar. Não abra arquivo de quem
+      você não conferiu.</p>
     <p class="hint"><b>O que fica exposto.</b> A outra pessoa fica sabendo do seu endereço IP, como numa chamada de
       vídeo. Com “pela internet”, <strong>o seu IP público vai dentro do link do convite e da resposta</strong>:
       quem vir o link vê o IP. O servidor STUN (stun.l.google.com) vê que você o usou, não a conversa. Em

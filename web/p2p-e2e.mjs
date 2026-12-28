@@ -7,10 +7,12 @@
 // their host candidates. Chromium normally hides local addresses behind mDNS
 // names, which do not resolve in CI containers; that is turned off here only.
 import { chromium, devices, firefox } from "playwright";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
+import { jpegSize } from "./p2p/files.js";
 import { decode, encode, randomId } from "./p2p/signal.js";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -21,7 +23,7 @@ const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
 const assets = () => "a/" + fs.readdirSync(path.join(DIST, "p2p", "a"))[0];
 
 export async function p2pChecks({ origin, check }) {
-  const browser = await chromium.launch({ args: ["--disable-features=WebRtcHideLocalIpsWithMdns"] });
+  const browser = await chromium.launch({ env: { ...process.env, LC_ALL: "C.UTF-8" }, args: ["--disable-features=WebRtcHideLocalIpsWithMdns"] });
   const page = async () => {
     const ctx = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
     const p = await ctx.newPage();
@@ -75,8 +77,8 @@ export async function p2pChecks({ origin, check }) {
     const pages_ = files.filter((f) => /\.(html|js|css)$/.test(f));
     const code = pages_.reduce((n, f) => n + fs.statSync(path.join(DIST, "p2p", f)).size, 0);
     const sent = pages_.reduce((n, f) => n + zlib.gzipSync(fs.readFileSync(path.join(DIST, "p2p", f))).length, 0);
-    check("p2p: página leve (HTML+JS+CSS < 110 KB, < 40 KB comprimida, sem Python)",
-          code < 110000 && sent < 40000 && !files.some((f) => /wasm|zip/.test(f)), `${code} bytes, ${sent} comprimida`);
+    check("p2p: página leve (HTML+JS+CSS < 125 KB, < 45 KB comprimida, sem Python)",
+          code < 125000 && sent < 45000 && !files.some((f) => /wasm|zip/.test(f)), `${code} bytes, ${sent} comprimida`);
     const manifest = JSON.parse(fs.readFileSync(path.join(DIST, "p2p", "manifest.webmanifest"), "utf8"));
     const iconsOk = manifest.icons.every((i) => {
       const png = fs.readFileSync(path.join(DIST, "p2p", i.src));
@@ -429,6 +431,159 @@ export async function p2pChecks({ origin, check }) {
     await e.ctx.close();
   };
 
+  // photos and files: offered, accepted, refused, stopped, cut
+  const said = (p, re) => p.waitForFunction((r) => new RegExp(r).test(document.querySelector("#log").textContent), re, { timeout: 30000 });
+  const press = (p, text) => p.locator("#log button", { hasText: text }).last().click();
+  const pick = (p, kind, name, buffer, mimeType = "application/octet-stream") => p.setInputFiles(`#${kind}-in`, { name, mimeType, buffer });
+  const saved = async (p) => {
+    const [d] = await Promise.all([p.waitForEvent("download"), p.locator("#log .save").last().click()]);
+    return { name: d.suggestedFilename(), bytes: fs.readFileSync(await d.path()) };
+  };
+  const sha = (b) => createHash("sha256").update(b).digest("hex");
+
+  const filesFlow = async (watch) => {
+    const a = await page(), b = await page();
+    await a.ctx.addInitScript(() => {
+      const make = crypto.subtle.generateKey; window.pairs = 0;
+      crypto.subtle.generateKey = function (...x) { window.pairs++; return make.apply(this, x); };
+    });
+    await b.ctx.addInitScript(() => {
+      const real = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, "bufferedAmount").get;
+      Object.defineProperty(RTCDataChannel.prototype, "bufferedAmount", { get() { return window.clogged ? 1e6 : real.call(this); } });
+    });
+    watch(["ana", a.p], ["bia", b.p]);
+    await connect(a, b, "ana", "bia");
+    await linked(b.p, "ana");
+
+    // a photo as a camera writes it: 3000x1500, with an EXIF block
+    const plain = Buffer.from((await a.p.evaluate(() => {
+      const c = document.createElement("canvas"); c.width = 3000; c.height = 1500;
+      const g = c.getContext("2d"); g.fillStyle = "#c03"; g.fillRect(0, 0, 3000, 1500);
+      return c.toDataURL("image/jpeg");
+    })).split(",")[1], "base64");
+    const exif = Buffer.from("Exif\0\0GPS-23.5505,-46.6333");
+    const camera = Buffer.concat([plain.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, exif.length + 2]), exif, plain.subarray(2)]);
+    await pick(a.p, "photo", "IMG_casa_da_ana.jpg", camera, "image/jpeg");
+    await said(b.p, "ana: foto \\(");
+    check("p2p: nada da foto chega antes de a pessoa aceitar", await b.p.locator("#log .save, #log canvas").count() === 0
+          && /bia: esperando aceitar/.test(await logText(a.p)));
+    check("p2p: os botões de receber e recusar ficam à vista", await b.p.evaluate(() => {
+      const log = document.querySelector("#log").getBoundingClientRect();
+      return [...document.querySelectorAll("#log button")].every((x) => x.getBoundingClientRect().bottom <= log.bottom);
+    }) && await b.p.locator("#log button").count() === 2);
+    await press(b.p, "receber");
+    await b.p.waitForSelector("#log canvas.photo", { timeout: 20000 });
+    const photo = await saved(b.p), size = jpegSize(photo.bytes);
+    check("p2p: foto vai sem localização, reduzida e sem o nome original", camera.includes("GPS-23") && !photo.bytes.includes("GPS-23") && !photo.bytes.includes("Exif")
+          && photo.name === "foto.jpg" && size.width === 2048 && size.height === 1024, JSON.stringify({ ...size, name: photo.name }));
+    const red = await b.p.evaluate(() => [...document.querySelector("#log canvas.photo").getContext("2d").getImageData(9, 9, 1, 1).data]);
+    check("p2p: a foto aparece na conversa", red[0] > 180 && red[1] < 30 && await b.p.evaluate(() => document.querySelector("#log canvas.photo").width) === 1024, String(red));
+    await pick(a.p, "photo", "x.jpg", Buffer.from("isto não é imagem"), "image/jpeg");
+    await a.p.waitForFunction(() => /não abre essa imagem/.test(document.querySelector("#status").textContent));
+    check("p2p: imagem que o navegador não abre não vai como foto", !/x\.jpg/.test(await logText(b.p)));
+
+    // a file, the other way (past many key renewals), with text getting through meanwhile
+    const data = randomBytes(6 * 1024 * 1024 + 123);
+    await pick(b.p, "file", "relatório final.html", data, "text/html");
+    const keysBefore = await a.p.evaluate(() => window.pairs);
+    await said(a.p, "bia: arquivo relatório final.html \\(6,0 MB\\)");
+    await b.p.evaluate(() => { window.clogged = true; });      // a slow network
+    await press(a.p, "receber");
+    await said(b.p, "relatório"); await a.p.waitForTimeout(700);
+    check("p2p: rede lenta: o arquivo espera em vez de encher o canal", /MB\) · 0%/.test(await logText(a.p)));
+    await b.p.evaluate(() => { window.clogged = false; });
+    await said(a.p, "· [1-9]\\d?%");
+    await b.p.fill("#text", "no meio"); await b.p.press("#text", "Enter");
+    await said(a.p, "bia: no meio");
+    check("p2p: mensagem passa enquanto o arquivo vai", !/recebido/.test(await logText(a.p)));
+    await said(a.p, "recebido");
+    const got = await saved(a.p);
+    check("p2p: arquivo de 6 MB chega inteiro, com o nome", sha(got.bytes) === sha(data) && got.name === "relatório final.html", got.name);
+    await a.p.evaluate(() => {
+      const make = URL.createObjectURL; let type = null;
+      URL.createObjectURL = (x) => { type = x.type; return make.call(URL, x); };
+      window.lastType = () => type;
+    });
+    await said(b.p, "ana: enviado");
+    const renewed = await a.p.evaluate(() => window.pairs) - keysBefore;
+    check("p2p: a chave se renova também para quem só recebe", renewed >= 5, `${renewed} vezes`);
+
+    // refused; too big; taken back; stopped half way. The conversation goes on
+    await pick(b.p, "file", "a.txt", Buffer.from("oi"));
+    await said(a.p, "a\\.txt"); await press(a.p, "recusar");
+    await said(b.p, "ana: não quis");
+    await a.p.evaluate(() => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array(26 * 1024 * 1024)], "grande.bin")); const i = document.querySelector("#file-in"); i.files = d.files; i.dispatchEvent(new Event("change")); });
+    await a.p.waitForFunction(() => /o limite é 25,0 MB/.test(document.querySelector("#status").textContent));
+    for (const n of [1, 2, 3, 4]) {             // more than may wait at once: each one taken back frees its place
+      await pick(b.p, "file", `b${n}.txt`, Buffer.from("oi"));
+      await said(a.p, `b${n}\\.txt`); await press(b.p, "cancelar");
+      await said(a.p, `b${n}\\.txt[^a-z]*B\\) · cancelado por bia`);
+    }
+    check("p2p: depois de cancelado, não dá mais para aceitar", await a.p.locator("#log button").count() === 0);
+    const big = randomBytes(24 * 1024 * 1024);
+    await pick(b.p, "file", "c.bin", big);
+    await said(a.p, "c\\.bin"); await press(a.p, "receber"); await said(a.p, "c\\.bin[^a-z]*MB\\) · [1-9]\\d?%"); await press(a.p, "cancelar");
+    await said(b.p, "ana: parou de receber");
+    await b.p.fill("#text", "segue"); await b.p.press("#text", "Enter");
+    await said(a.p, "bia: segue");
+    check("p2p: recusar, cancelar e parar no meio não derrubam a conversa", await a.p.isEnabled("#text") && await a.p.locator("#log .save").count() === 1);
+    // the last type a received file was given
+    await pick(b.p, "file", "d.html", Buffer.from("<script>alert(1)</script>"), "text/html");
+    await said(a.p, "d\\.html"); await press(a.p, "receber"); await a.p.waitForFunction(() => window.lastType());
+    check("p2p: HTML recebido fica como arquivo comum", await a.p.evaluate(() => window.lastType()) === "application/octet-stream");
+
+    // the sender leaves half way
+    await pick(b.p, "file", "e.bin", big);
+    await said(a.p, "e\\.bin"); await press(a.p, "receber"); await said(a.p, "e\\.bin[^a-z]*MB\\) · [1-9]\\d?%");
+    await b.p.close({ runBeforeUnload: true });
+    await said(a.p, "interrompido");
+    check("p2p: quem manda sai no meio e o outro lado fica sabendo", await a.p.isDisabled("#photo") && await a.p.locator("#log .save").count() === 2);
+    await a.ctx.close(); await b.ctx.close();
+  };
+
+  // members that do not follow the file messages
+  const hostileFiles = async (watch) => {
+    const say = 'sendTo(l, { t: "m", text });';
+    const meet = async (code) => {
+      const h = await page(), x = await hostile(say, `{ ${code} }`);
+      watch(["dona", h.p], ["hostil", x.p]);
+      await connect(h, x, "dona", "hostil");
+      await x.p.waitForSelector("#chat:not([hidden])", { timeout: 20000 });
+      await x.p.fill("#text", "oi"); await x.p.press("#text", "Enter");
+      return [h, x];
+    };
+    const end = async (h, x) => { await h.ctx.close(); await x.ctx.close(); };
+    let [h, x] = await meet('sendTo(l, { t: "f", id: "aaaaaaaaaaaa", name: "a", size: 9 }); sendTo(l, { t: "fd", id: "aaaaaaaaaaaa", d: "AAAAAAAAAAAA" });');
+    await said(h.p, "arquivo que ninguém aceitou");
+    check("p2p: arquivo empurrado sem aceite corta a ligação", await h.p.locator("#log .save").count() === 0);
+    await end(h, x);
+    [h, x] = await meet('sendTo(l, { t: "f", id: "aaaaaaaaaaaa", name: "a", size: 99999999999 });');
+    await said(h.p, "cortada por segurança: arquivo inválido");
+    check("p2p: oferta maior que o limite corta a ligação", true);
+    await end(h, x);
+    [h, x] = await meet('for (let i = 0; i < 9; i++) sendTo(l, { t: "f", id: "aaaaaaaaaaa" + i, name: "n" + i, size: 9 }); sendTo(l, { t: "m", text });');
+    await said(h.p, "hostil: oi");
+    check("p2p: ofertas demais não enchem a tela", await h.p.locator("#log .acts").count() === 3);
+    await end(h, x);
+    // a member on the page from before files: it is not sent any
+    h = await page(); x = await hostile("files: 1, ", "");
+    watch(["dona", h.p], ["antiga", x.p]);
+    await connect(h, x, "dona", "antiga");
+    await pick(h.p, "file", "a.txt", Buffer.from("oi"));
+    await h.p.waitForFunction(() => /ninguém aqui pode receber/.test(document.querySelector("#status").textContent));
+    check("p2p: página de versão antiga não recebe oferta de arquivo", !/arquivo/.test(await logText(x.p)));
+    await end(h, x);
+    // a "photo" that declares 60000x60000 pixels, sent when accepted
+    [h, x] = await meet(`l.files = true; const bomb = new Uint8Array(400); bomb.set([255,216,255,192,0,17,8,234,96,234,96,3]);
+      sendFile(new Blob([bomb]), "x", true);`);
+    await said(h.p, "foto \\(");
+    await h.p.evaluate(() => { const real = window.createImageBitmap; window.decoded = 0; window.createImageBitmap = (...a) => { window.decoded++; return real(...a); }; });
+    await press(h.p, "receber"); await said(h.p, "recebido");
+    await h.p.waitForTimeout(500);
+    check("p2p: foto que declara uma imagem gigante não é aberta", await h.p.evaluate(() => window.decoded) === 0 && await h.p.locator("#log canvas").count() === 0);
+    await end(h, x);
+  };
+
   // Firefox with Chromium, each inviting the other. Needed in CI; skipped, and said so,
   // where Playwright's Firefox is not installed.
   const otherBrowser = async (watch) => {
@@ -452,6 +607,11 @@ export async function p2pChecks({ origin, check }) {
         await guest.p.waitForFunction(() => document.querySelector("#log").textContent.includes("m59."), null, { timeout: 15000 });
         await guest.p.fill("#text", "volta"); await guest.p.press("#text", "Enter");
         await host.p.waitForFunction(() => document.querySelector("#log").textContent.includes("bia: volta"), null, { timeout: 15000 });
+        await pick(host.p, "file", "f.bin", Buffer.alloc(300000, 7));
+        await said(guest.p, "f\\.bin"); await press(guest.p, "receber"); await said(guest.p, "recebido");
+        await pick(guest.p, "photo", "p.png", fs.readFileSync(path.join(DIST, "p2p", "icon-192.png")), "image/png");
+        await said(host.p, "foto \\("); await press(host.p, "receber");
+        await host.p.waitForSelector("#log canvas.photo", { timeout: 15000 });
         check(`p2p: ${foxInvites ? "Firefox convida Chromium" : "Chromium convida Firefox"}: mesmos emojis, mensagens nos dois sentidos`, same);
         await f.p.context().close(); await c.ctx.close();
       }
@@ -467,7 +627,7 @@ export async function p2pChecks({ origin, check }) {
     }
   };
   try {
-    await Promise.all([conversation, hostileMember, attacksAndEdges, otherBrowser].map(run));
+    await Promise.all([conversation, hostileMember, attacksAndEdges, filesFlow, hostileFiles, otherBrowser].map(run));
   } finally {
     await browser.close();
   }

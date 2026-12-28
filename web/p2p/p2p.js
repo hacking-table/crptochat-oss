@@ -20,7 +20,8 @@
 // Everything that comes from another browser (invites, answers, relayed setup,
 // messages) is untrusted: size-checked, parsed strictly and only shown as text.
 
-import { EMOJI, Session } from "./crypto.js";
+import { EMOJI, Session, b64url } from "./crypto.js";
+import { MAX_FILE, MAX_SIDE, PIECE, Pieces, fileName, fitsScreen, framesFor, jpegSize, readOffer, sizeText } from "./files.js";
 import { MAX_CODE, decode, encode, isId, randomId, sdpFingerprint } from "./signal.js";
 import { encode as qrEncode } from "./qr.js";
 import { cleanNick, cleanText, uniqueNick } from "./text.js";
@@ -34,6 +35,9 @@ const MAX_LINES = 2000;          // lines kept on screen
 const LINK_TIMEOUT = 30000;      // a link that does not open by then is dropped (it frees its place)
 const INVITE_MS = 60 * 60000;    // an unanswered invite stops working after this
 const BURST = 120, REFILL = 10;  // messages a member may send at once, and per second after that
+const MAX_OFFERS = 3;            // files one member may have waiting or on the way here
+const QUEUED = 256 * 1024;       // bytes of a file waiting in the channel: text still gets through
+const PREVIEW = 1024;            // pixels of a photo on screen (phones have little memory for these)
 const STUN = [{ urls: "stun:stun.l.google.com:19302" }];
 const CHANNEL = "crptochat-p2p";
 
@@ -127,16 +131,27 @@ const invites = new Map();    // invite id -> { pc, dc, timer }: invites waiting
 let chatOpen = false;
 let unread = 0;
 
+// Call before adding to the conversation; what it returns, after: whoever was at the
+// end goes on seeing the end, whoever is reading older lines stays there.
+function follow() {
+  const log = $("log"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  return () => { if (atEnd) log.scrollTop = log.scrollHeight; };
+}
+
 function line(cls, who, text) {
   const p = el("p", cls);
   p.append(el("time", "", clock() + " "));
   if (who) p.append(el("span", "who", who + ": "));
   p.append(document.createTextNode(text));
-  const log = $("log"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  const log = $("log"), end = follow();
   log.append(p);
-  while (log.childElementCount > MAX_LINES) log.firstElementChild.remove();
-  if (atEnd || cls === "me") log.scrollTop = log.scrollHeight;     // reading older lines: stay there
+  while (log.childElementCount > MAX_LINES) {
+    if (log.firstElementChild.dataset.url) URL.revokeObjectURL(log.firstElementChild.dataset.url);
+    log.firstElementChild.remove();
+  }
+  if (cls === "me") log.scrollTop = log.scrollHeight; else end();
   if (cls === "them" && document.hidden) document.title = `(${++unread}) crptochat p2p`;
+  return p;
 }
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) { unread = 0; document.title = "crptochat p2p"; }
@@ -209,11 +224,14 @@ $("check-no").addEventListener("click", () => {
 
 const openLinks = (except) => [...links].filter(([id, l]) => l.open && id !== except);
 
-// Encrypted, in order: each message waits for the one before it.
+// Encrypted, in order: each message waits for the one before it. Without a message,
+// only the key is renewed, when it is time: who receives a lot and says nothing renews it too.
 function sendTo(l, msg) {
-  l.out = l.out.then(async () => {
-    const frame = await l.session.seal(msg);
-    if (l.dc.readyState === "open") l.dc.send(frame);
+  return l.out = l.out.then(async () => {
+    if (msg) {
+      const frame = await l.session.seal(msg);
+      if (l.dc.readyState === "open") l.dc.send(frame);
+    }
     const renew = await l.session.renewal();
     if (renew) l.dc.send(await l.session.seal(renew));
   }).catch(() => {});
@@ -229,7 +247,8 @@ function sendBye(l) { try { if (l.dc && l.dc.readyState === "open") l.dc.send('{
 // open in a short time.
 function addLink(id, pc, dc, via = "") {
   const l = { pc, dc: null, nick: known.get(id) || "", via, session: null, open: false, verified: false,
-              out: Promise.resolve(), in: Promise.resolve(), waiting: 0, credit: BURST, at: performance.now() };
+              out: Promise.resolve(), in: Promise.resolve(), credit: BURST, at: performance.now(),
+              files: false, incoming: new Map(), stopped: new Set(), grant: 0 };
   links.set(id, l);
   const bind = (channel) => {
     l.dc = channel;
@@ -264,6 +283,7 @@ function allowed(l) {
   const now = performance.now();
   l.credit = Math.min(BURST, l.credit + (now - l.at) * REFILL / 1000);
   l.at = now;
+  if (l.credit < 1 && l.grant > 0) { l.grant--; return true; }     // the pieces of a file accepted here
   return --l.credit >= 0;
 }
 
@@ -280,6 +300,7 @@ function drop(id, l) {
   links.delete(id);
   try { l.pc.close(); } catch { /* already */ }
   known.delete(id);
+  filesOf(id, l);
   if (l.open) line("sys", "", `${l.nick} saiu da conversa`);
   else if (!chatOpen) {
     status("a conexão direta não passou. " + (overInternet()
@@ -292,7 +313,7 @@ function drop(id, l) {
   }
   if (!chatOpen) return;
   render();
-  if (!links.size) { line("sys", "", "a conversa terminou: não sobrou ninguém conectado"); $("text").disabled = true; }
+  if (!links.size) { line("sys", "", "a conversa terminou: não sobrou ninguém conectado"); for (const c of ["text", "photo", "file"]) $(c).disabled = true; }
 }
 
 async function receive(id, l, data) {
@@ -304,7 +325,7 @@ async function receive(id, l, data) {
     const reply = await l.session.handshake(msg);
     if (reply) l.dc.send(JSON.stringify(reply));
     if (l.session.ready) {
-      sendTo(l, { t: "hi", id: me.id, nick: me.nick, members: openLinks(id).map(([mid, m]) => ({ id: mid, nick: m.nick })) });
+      sendTo(l, { t: "hi", id: me.id, nick: me.nick, files: 1, members: openLinks(id).map(([mid, m]) => ({ id: mid, nick: m.nick })) });
     }
     return;
   }
@@ -313,10 +334,12 @@ async function receive(id, l, data) {
   if (!msg || typeof msg.t !== "string") return;
   const reply = await l.session.control(msg);     // the page's cipher renewing its key
   if (reply !== undefined) { if (reply) sendTo(l, reply); return; }
+  sendTo(l, null);
   if (msg.t === "hi" && !l.open) {
     if (msg.id !== id) throw new Error("não é quem deveria ser");
     l.nick = nickFor(msg.nick, id);
     l.open = true;
+    l.files = msg.files === 1;                    // a page from before files does not say it
     known.set(id, l.nick);
     enterChat();
     line("sys", "", `${l.nick} entrou na conversa`);
@@ -328,6 +351,12 @@ async function receive(id, l, data) {
     return;                                       // nothing before the hello
   } else if (msg.t === "m" && typeof msg.text === "string") {
     line("them", l.nick, cleanText(msg.text.slice(0, MAX_TEXT)));
+  } else if (msg.t === "f") {
+    fileOffered(id, l, readOffer(msg));
+  } else if (msg.t === "fd") {
+    piece(l, msg);
+  } else if (msg.t === "fy" || msg.t === "fn") {
+    if (isId(msg.id)) answered(id, l, msg);
   } else if (msg.t === "join") {
     meet(msg, id);
     render();
@@ -408,6 +437,179 @@ $("send").addEventListener("submit", (ev) => {
   line("me", me.nick || "você", text);
   $("text").value = "";
 });
+
+// ------------------------------------------------------ photos and files (files.js)
+
+const outgoing = new Map();   // file id -> { blob, to: Map(member id -> { nick, state }), ... }: ours, until all are done
+
+const button = (text, act) => { const b = el("button", "ghost", text); b.type = "button"; b.addEventListener("click", act); return b; };
+
+// the line of a file: what it is, how it goes, and its buttons
+function fileLine(cls, who, f, ...buttons) {
+  const end = follow(), p = line(cls, who, `${f.photo ? "foto" : "arquivo " + f.name} (${sizeText(f.size)})`);
+  const state = el("span", "state");
+  state.setAttribute("aria-live", "off");         // a screen reader must not read every 1%
+  const box = el("span", "acts");
+  box.append(...buttons);
+  p.append(state, box);
+  end();
+  return { p, set: (text, over = false) => { state.textContent = " · " + text; if (over) box.remove(); } };
+}
+
+// Drawn on a canvas: the page's policy (CSP) goes on refusing images that are not the site's.
+async function preview(p, blob) {
+  if (!fitsScreen(jpegSize(new Uint8Array(await blob.slice(0, 65536).arrayBuffer())))) return;
+  const image = await createImageBitmap(blob), c = el("canvas", "photo");
+  const scale = Math.min(1, PREVIEW / Math.max(image.width, image.height));
+  c.width = Math.max(1, Math.round(image.width * scale)); c.height = Math.max(1, Math.round(image.height * scale));
+  c.getContext("2d").drawImage(image, 0, 0, c.width, c.height);
+  image.close();
+  c.setAttribute("role", "img");
+  c.setAttribute("aria-label", "foto");
+  const end = follow();
+  p.append(c);
+  end();
+}
+
+// ---- sending
+
+function sendFile(blob, name, photo) {
+  const to = openLinks().filter(([, l]) => l.files);
+  if (!to.length) throw new Error("ninguém aqui pode receber arquivos (a outra página é de uma versão antiga)");
+  if (blob.size < 1) throw new Error("o arquivo está vazio");
+  if (blob.size > MAX_FILE) throw new Error(`o limite é ${sizeText(MAX_FILE)}, e este tem ${sizeText(blob.size)}`);
+  if (outgoing.size >= MAX_OFFERS) throw new Error("espere os outros arquivos terminarem, ou cancele um");
+  const f = { id: randomId(), blob, name: fileName(name), size: blob.size, photo,
+              to: new Map(openLinks().map(([id, l]) => [id, { nick: l.nick, state: l.files ? "esperando aceitar" : "não recebe (versão antiga)", over: !l.files }])) };
+  outgoing.set(f.id, f);
+  f.line = fileLine("me", me.nick || "você", f, button("cancelar", () => {
+    for (const [id, t] of f.to) if (!t.over) { sendTo(links.get(id), { t: "fn", id: f.id }); progress(f, id, "cancelado", true); }
+  }));
+  if (photo) preview(f.line.p, blob).catch(() => {});
+  for (const [id, l] of to) { sendTo(l, { t: "f", id: f.id, name: f.name, size: f.size, photo }); progress(f, id, "esperando aceitar"); }
+}
+
+function progress(f, id, state, over = false) {
+  const t = f.to.get(id);
+  t.state = state;
+  t.over = over;
+  const all = [...f.to.values()], done = all.every((x) => x.over);
+  f.line.set(all.map((x) => `${x.nick}: ${x.state}`).join(" · "), done);
+  if (done) outgoing.delete(f.id);
+}
+
+function answered(id, l, msg) {
+  const got = msg.t === "fn" && l.incoming.get(msg.id);
+  if (got) {                                      // the sender gave up; nothing of it comes after this
+    l.incoming.delete(msg.id);
+    if (got.pieces) l.grant = Math.max(0, l.grant - framesFor(got.size - got.pieces.got));
+    got.line.set(`cancelado por ${l.nick}`, true);
+    return;
+  }
+  const f = outgoing.get(msg.id), t = f && f.to.get(id);
+  if (!t || t.over) return;
+  if (msg.t === "fn") progress(f, id, t.going ? "parou de receber" : "não quis", true);
+  else if (!t.going) { t.going = true; push(f, id, l, t).catch(() => { if (!t.over) progress(f, id, "não deu para ler o arquivo", true); sendTo(l, { t: "fn", id: f.id }); }); }
+}
+
+const drained = (dc) => (dc.bufferedAmount <= QUEUED ? null : new Promise((ok) => {
+  dc.bufferedAmountLowThreshold = QUEUED / 2;
+  const go = () => { clearTimeout(timer); dc.removeEventListener("bufferedamountlow", go); ok(); };
+  const timer = setTimeout(go, 1000);
+  dc.addEventListener("bufferedamountlow", go);
+}));
+
+async function push(f, id, l, t) {
+  for (let at = 0; at < f.size; at += PIECE) {
+    const bytes = new Uint8Array(await f.blob.slice(at, at + PIECE).arrayBuffer());
+    while (!t.over && l.dc.bufferedAmount > QUEUED) await drained(l.dc);
+    if (t.over) return;                           // refused, cancelled or gone meanwhile
+    await sendTo(l, { t: "fd", id: f.id, d: b64url(bytes) });
+    if (!t.over) progress(f, id, `${Math.floor(Math.min(at + PIECE, f.size) * 100 / f.size)}%`);
+  }
+  if (!t.over) progress(f, id, "enviado", true);
+}
+
+// ---- receiving
+
+function fileOffered(id, l, f) {
+  if (l.incoming.has(f.id) || l.stopped.has(f.id)) throw new Error("arquivo repetido");
+  if (l.incoming.size >= MAX_OFFERS) { sendTo(l, { t: "fn", id: f.id }); return; }
+  l.incoming.set(f.id, f);
+  const stop = (text) => () => {
+    if (l.incoming.get(f.id) !== f) return;
+    l.incoming.delete(f.id);
+    l.stopped.add(f.id);                          // its pieces already on the way are dropped
+    sendTo(l, { t: "fn", id: f.id });
+    f.line.set(text, true);
+  };
+  f.line = fileLine("them", l.nick, f, button("receber", (ev) => {
+    if (l.incoming.get(f.id) !== f || f.pieces) return;
+    f.pieces = new Pieces(f.size);
+    l.grant += framesFor(f.size);
+    sendTo(l, { t: "fy", id: f.id });
+    f.line.set("0%");
+    ev.target.parentElement.replaceChildren(button("cancelar", stop("cancelado")));
+  }), button("recusar", stop("recusado")));
+}
+
+function piece(l, msg) {
+  const f = l.incoming.get(msg.id);
+  if (!f && l.stopped.has(msg.id)) return;
+  if (!f || !f.pieces) throw new Error("arquivo que ninguém aceitou");
+  if (!f.pieces.add(msg.d)) { f.line.set(`${Math.floor(f.pieces.got * 100 / f.size)}%`); return; }
+  l.incoming.delete(f.id);
+  f.line.set("recebido", true);
+  // never as a page: a file opened from here would run as if it were this site
+  const blob = new Blob(f.pieces.parts, { type: f.photo ? "image/jpeg" : "application/octet-stream" });
+  const save = el("a", "save", "salvar");
+  save.href = f.line.p.dataset.url = URL.createObjectURL(blob);
+  save.download = f.name;
+  f.line.p.append(save);
+  if (f.photo) preview(f.line.p, blob).catch(() => {});
+}
+
+// the link with `id` is gone, and with it every file on its way
+function filesOf(id, l) {
+  for (const f of l.incoming.values()) f.line.set("interrompido", true);
+  l.incoming.clear();
+  for (const f of outgoing.values()) if (f.to.has(id) && !f.to.get(id).over) progress(f, id, "saiu antes do fim", true);
+}
+
+// ---- choosing
+
+// A photo is drawn again and saved as a new JPEG: the place where it was taken, the
+// date and the device, which the camera writes in the file, stay behind.
+async function cleanPhoto(file) {
+  const image = await createImageBitmap(file), scale = Math.min(1, MAX_SIDE / Math.max(image.width, image.height));
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(image.width * scale)); c.height = Math.max(1, Math.round(image.height * scale));
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(image, 0, 0, c.width, c.height);
+  image.close();
+  const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.85));
+  if (!blob) throw new Error("sem imagem");
+  return blob;
+}
+
+for (const kind of ["photo", "file"]) {
+  const input = $(kind + "-in");
+  $(kind).addEventListener("click", () => input.click());
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    input.value = "";
+    if (!file) return;
+    status("");
+    try {
+      if (kind === "file") sendFile(file, file.name, false);
+      else {
+        const blob = await cleanPhoto(file).catch(() => { throw new Error("este navegador não abre essa imagem. “Mandar arquivo” manda o original, com a localização que ele tiver"); });
+        sendFile(blob, "foto.jpg", true);
+      }
+    } catch (err) { status("não foi enviado: " + (err.message || err), "err"); }
+  });
+}
 
 // ------------------------------------------------------ the screen stays on
 

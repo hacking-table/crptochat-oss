@@ -69,3 +69,8 @@ legend { color: var(--dim); font-size: 12.5px; padding: 0 6px; }
 button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
 #log time { color: var(--dim); font-size: 11px; }
 #log .bad { color: var(--danger); }
+/* a photo or a file in the conversation */
+#log .state { color: var(--dim); }
+#log .acts { display: flex; gap: 8px; margin: 6px 0; text-indent: 0; }
+#log .save { display: inline-flex; align-items: center; min-height: 44px; margin-left: 10px; color: var(--cyan); text-indent: 0; }
+#log .photo { display: block; max-width: 100%; max-height: 50vh; margin: 6px 0; border-radius: var(--r-sm); }
