@@ -33,6 +33,14 @@ jobs:
           sw_vers; xcodebuild -version || true
           defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
           xcrun simctl list runtimes; xcrun simctl list devices available | grep iPhone | tail -12
+      - name: Liga o iPhone simulado      # now, so that it settles while the rest is installed
+        run: |
+          IPHONE=$(xcrun simctl list devices available -j | python -c '
+          import json, sys
+          found = [(r, d["udid"], d["name"]) for r, all in json.load(sys.stdin)["devices"].items() if ".iOS-" in r for d in all if d["name"].startswith("iPhone")]
+          print(max(found, key=lambda x: [int(n) for n in x[0].rsplit("iOS-")[1].split("-")])[1])')
+          echo "IPHONE=$IPHONE" >> "$GITHUB_ENV"
+          xcrun simctl boot "$IPHONE"
       - name: Dependências e build
         run: |
           python web/fetch_vendor.py
@@ -48,13 +56,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           mkdir -p "$RUNNER_TEMP/telas"
-          IPHONE=$(xcrun simctl list devices available -j | python -c '
-          import json, sys
-          found = [(r, d["udid"], d["name"]) for r, all in json.load(sys.stdin)["devices"].items() if ".iOS-" in r for d in all if d["name"].startswith("iPhone")]
-          print(max(found, key=lambda x: [int(n) for n in x[0].rsplit("iOS-")[1].split("-")])[1])')
-          export IPHONE
-          xcrun simctl boot "$IPHONE"; xcrun simctl bootstatus "$IPHONE" -b > /dev/null
-          xcrun simctl openurl "$IPHONE" http://localhost:1/ || true      # Safari open: its first start is slow
+          xcrun simctl bootstatus "$IPHONE" > /dev/null
+          for i in 1 2 3 4 5; do      # Safari open before the test: its first start is slow, and may time out
+            xcrun simctl openurl "$IPHONE" http://localhost:1/ && break
+            echo "o Safari do iPhone não abriu ($i)"; sleep 10
+          done
           sleep 10
           SHOTS="$RUNNER_TEMP/telas" node web/p2p-safari.mjs iphone
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
