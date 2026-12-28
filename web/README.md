@@ -371,15 +371,17 @@ um bit trocado em cada campo, repetição e reordenação, ML-KEM contra o OpenS
 mil convites adulterados) e `p2p-e2e.mjs` (depois do build, e também dentro do
 `e2e.mjs`): conversa a dois, grupo de três, quem convidou sai e os outros seguem,
 fotos e arquivos (aceitar, recusar, parar no meio, bytes sem aceite, foto-bomba), membro hostil, mensagem sem cifra, inundação, emojis diferentes, 200 respostas
-aleatórias, convite vencido e inválido.
+aleatórias, convite vencido e inválido. O `p2p-safari.mjs` roda num Mac do CI (`safari.yml`):
+Safari do macOS e do iPhone simulado, cada um com o Chromium, convidando e sendo convidado, com QR code,
+mensagens, arquivo e foto nos dois sentidos.
 
 ## Limitações conhecidas
 
 - No cliente completo, transferência P2P de arquivos e mensagens de voz não funcionam (precisam de
   socket e de ffmpeg); arquivos pelo servidor devem funcionar, mas não testei.
 - `/update` não se aplica: quem atualiza é o site.
-- Não testado em Safari/iOS de verdade. A página p2p é testada em Firefox e Chromium;
-  o cliente completo, só em Chromium.
+- Não testado num iPhone de verdade (câmera, tela bloqueada, rede do celular). A página p2p é
+  testada em Chromium, Firefox, Safari do macOS e do iPhone simulado; o cliente completo, só em Chromium.
 
 ## Próximos passos
 
